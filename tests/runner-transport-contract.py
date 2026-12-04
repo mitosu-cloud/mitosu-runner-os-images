@@ -21,7 +21,7 @@ class PackagedRunner(unittest.TestCase):
         self.claim = {key: self.marker[key] for key in (
             "image_id", "profile_revision", "runner_protocol", "runner_transport",
             "runner_source_digest", "toolchains", "capabilities")}
-        self.claim.update(tool_uid=1000, tool_gid=1000)
+        self.claim.update(tool_uid=1000, tool_gid=1000, guest_target="linux_x86_64")
         self.arch = self.marker["architecture"]
         self.binary_hash = self.lock["binary_sha256"][self.arch]
         self.claim["marker_sha256"] = self.marker_file()[0]
@@ -60,6 +60,11 @@ class PackagedRunner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs on runner_transport"):
             self.verify()
 
+    def test_incorrect_guest_target(self):
+        self.claim["guest_target"] = "linux_aarch64"
+        with self.assertRaisesRegex(ValueError, "target differs"):
+            self.verify()
+
     def test_incorrect_source_claim(self):
         self.claim["runner_source_digest"] += "0"
         with self.assertRaisesRegex(ValueError, "unqualified"):
@@ -86,6 +91,22 @@ class RunnerQualification(unittest.TestCase):
              patch.object(images, "stopped_container", side_effect=stopped), \
              patch.object(images, "read_file", side_effect=lambda arch, *_: (arch, b"")):
             return images.qualify(images.RUNNER + "@sha256:" + "a" * 64)
+
+    def test_alternate_entrypoint_or_default_arguments_refused(self):
+        settings = [
+            {"Entrypoint": ["/bin/sh"]},
+            {"Entrypoint": [images.RUNNER_PATH, "--version"]},
+            {"Entrypoint": [images.RUNNER_PATH], "Cmd": ["--version"]},
+        ]
+        for config in settings:
+            with self.subTest(config=config):
+                with patch.object(images, "docker", side_effect=[
+                    "container", "image", "linux/amd64", json.dumps(config), "",
+                ]) as docker:
+                    with self.assertRaisesRegex(ValueError, "entrypoint"):
+                        with images.stopped_container("workload", "amd64"):
+                            self.fail("unexpected image configuration passed")
+                    docker.assert_called_with("rm", "--volumes", "container")
 
     def test_both_binaries_checked(self):
         profiles = dict.fromkeys(("linux/amd64", "linux/arm64"), images.PROFILE)

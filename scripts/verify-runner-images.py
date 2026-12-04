@@ -36,6 +36,9 @@ def stopped_container(image, arch):
         config = docker("inspect", "--type", "container", "--format", "{{.Image}}", cid)
         require(docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", config)
                 == platform, "image configuration has the wrong platform")
+        settings = json.loads(docker("image", "inspect", "--format", "{{json .Config}}", config))
+        require(settings.get("Entrypoint") == [RUNNER_PATH] and not settings.get("Cmd"),
+                "unexpected runner entrypoint or default arguments")
         yield cid
     finally:
         docker("rm", "--volumes", cid)
@@ -96,6 +99,8 @@ def verify_workload(cid, arch, attestation, lock):
     require(lock["status"] == "locked" and lock["verified_transport"] == PROFILE
             and lock["repository"] == RUNNER and attestation["runner_source_digest"] == pinned
             and attestation["runner_transport"] == PROFILE, "unqualified workload runner")
+    expected_target = {"amd64": "linux_x86_64", "arm64": "linux_aarch64"}[arch]
+    require(attestation["guest_target"] == expected_target, "runner target differs from the pack")
     marker_hash, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
     require(marker_hash == attestation["marker_sha256"], "signed image marker hash mismatch")
     marker = json.loads(raw)
