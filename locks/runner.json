@@ -2,6 +2,11 @@
   "schema_version": 1,
   "status": "locked",
   "repository": "ghcr.io/mitosu-cloud/mitosurunner",
-  "index_digest": "sha256:c23f873a527dc61059404252209fc5cabfd5e617ca002426eef45bcfc328ad19",
-  "binary_path": "/usr/local/bin/mitosurunner"
+  "index_digest": "sha256:6cde44d4ea5c43610f1df5c7ea79d51d249be652d1f5b11f94392e9ed7fe1eb1",
+  "verified_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
+  "binary_path": "/usr/local/bin/mitosurunner",
+  "binary_sha256": {
+    "amd64": "ab2607bd199c9d8022d300202df74a2b87740b244cab63c371716413e1d12f35",
+    "arm64": "289b89f931405e19fb191bb8543edeb50cea7a2d206f36e4da1a843ac192fa4a"
+  }
 }

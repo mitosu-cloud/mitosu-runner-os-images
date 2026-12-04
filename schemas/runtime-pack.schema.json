@@ -140,6 +140,7 @@
         "guest_target",
         "marker_sha256",
         "runner_protocol",
+        "runner_transport",
         "runner_source_digest",
         "tool_uid",
         "tool_gid",
@@ -170,6 +171,7 @@
         },
         "marker_sha256": { "$ref": "#/definitions/sha256" },
         "runner_protocol": { "const": "mitosu.runner.v1" },
+        "runner_transport": { "const": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" },
         "runner_source_digest": {
           "type": "string",
           "pattern": "^.+@sha256:[a-f0-9]{64}$"

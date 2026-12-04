@@ -11,10 +11,13 @@
     "source_revision",
     "image_reference",
     "runner_version",
+    "runner_transport",
     "execution",
     "duration_seconds",
     "status"
   ],
+  "if": { "properties": { "status": { "const": "passed" } } },
+  "then": { "properties": { "runner_transport": { "const": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" } } },
   "properties": {
     "schema_version": { "const": 1 },
     "image_id": { "type": "string", "minLength": 1 },
@@ -26,6 +29,7 @@
       ]
     },
     "image_reference": { "type": "string", "minLength": 1 },
+    "runner_transport": { "enum": ["unknown", "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"] },
     "runner_version": { "type": "string" },
     "execution": { "enum": ["native", "emulated", "unknown"] },
     "duration_seconds": { "type": "integer", "minimum": 0 },

@@ -50,6 +50,7 @@ image_id=unknown
 architecture=unknown
 source_revision=unknown
 runner_version=unknown
+runner_transport=unknown
 execution=unknown
 summary_path=
 staging_directory=
@@ -71,6 +72,7 @@ write_summary() {
     --arg architecture "$architecture" \
     --arg source_revision "$source_revision" \
     --arg image_reference "$image_reference" \
+    --arg runner_transport "$runner_transport" \
     --arg runner_version "$runner_version" \
     --arg execution "$execution" \
     --arg status "$status" \
@@ -82,6 +84,7 @@ write_summary() {
       source_revision: $source_revision,
       image_reference: $image_reference,
       runner_version: $runner_version,
+      runner_transport: $runner_transport,
       execution: $execution,
       duration_seconds: $duration_seconds,
       status: $status
@@ -213,6 +216,12 @@ runner_version=$(run_podman run --rm --network none --read-only \
   --tmpfs /run:rw,mode=0755 \
   --tmpfs /tmp:rw,mode=1777 \
   "$image_reference" --version)
+reported_transport=$(run_podman run --rm --network none --read-only \
+  --security-opt no-new-privileges --user 1000:1000 \
+  --tmpfs /tmp:rw,mode=1777 "$image_reference" check-transport)
+[[ $reported_transport == "$(jq -er '.runner_transport' "$marker_path")" ]] ||
+  die 'live runner transport differs from the image marker'
+runner_transport=$reported_transport
 
 case $profile in
   node)

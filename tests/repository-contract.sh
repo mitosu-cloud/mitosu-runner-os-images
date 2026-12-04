@@ -155,3 +155,5 @@ if "$REPOSITORY_ROOT/scripts/validate-locks.sh" --build-ready \
   fail 'pending input locks were accepted as build-ready'
 fi
 pass 'pending locks cannot be used as build inputs'
+
+python3 "$REPOSITORY_ROOT/tests/runner-transport-contract.py"

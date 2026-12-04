@@ -51,6 +51,14 @@ for image_name in openshell_supervisor_image openshell_sandbox_runtime_image; do
     die "production runtime pack must contain one unattested $image_name entry"
 done
 
+runner_lock="$REPOSITORY_ROOT/locks/runner.json"
+runner_ref=$(jq -er 'select(.status == "locked" and .verified_transport == "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s")
+  | .repository + "@" + .index_digest' "$runner_lock") ||
+  die 'production requires a runner digest qualified for hybrid transport on both architectures'
+jq -e --arg runner "$runner_ref" '
+  all(.oci_images[] | select(.attestation != null); .attestation.runner_source_digest == $runner)
+' "$manifest" >/dev/null || die 'attested workload image uses a different runner digest from the qualified lock'
+
 target_arch=$(jq -er '.target_arch' "$manifest")
 guest_target="linux_$target_arch"
 for image_id in ubuntu-26.04-node ubuntu-26.04-python; do

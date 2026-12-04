@@ -75,11 +75,26 @@ checksum-pinned Python.org 3.14.4 source and installs checksum-pinned uv 0.10.8.
 Both retain the snapshot-locked native build prerequisites, run as UID/GID
 1000, use `/mitosu/workspace`, and contain no OpenShell policy.
 
-The checked-in runner lock selects the public multi-platform
+The checked-in runner lock selects the multi-platform
 `ghcr.io/mitosu-cloud/mitosurunner` image by immutable OCI index digest. Local
 pipeline work may provide `RUNNER_IMAGE` and `RUNNER_SOURCE_DIGEST` explicitly;
 both must be immutable digest references and the override is recorded in build
-and smoke reports. Overrides never update or bypass the release lock.
+and smoke reports. The lock also records the negotiated Noise profile and the
+SHA-256 of the executable for each Linux architecture. To qualify a published
+runner index, use a Docker builder that can run amd64 and arm64 containers.
+
+```sh
+python3 scripts/verify-runner-images.py qualify "$RUNNER_INDEX_REFERENCE" > /tmp/runner-lock.json
+diff -u locks/runner.json /tmp/runner-lock.json
+```
+
+The verifier starts both guest binaries under an unprivileged identity. Each
+must complete an encrypted greeting and shutdown over stdio using X25519 and
+ML-KEM-1024. The build and smoke stages repeat the exchange with the installed
+runner. Before signing a pack, the release job reads each digest-pinned workload
+image from a stopped container, compares its marker with the manifest, and
+checks its actual executable against the architecture-specific hash in the
+reviewed lock. Local overrides cannot qualify a different runner for release.
 
 Smoke a built image with no network and a read-only root filesystem:
 

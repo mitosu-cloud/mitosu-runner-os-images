@@ -132,6 +132,7 @@ cat >"$staging/oci-images.json" <<EOF
       "guest_target": "linux_x86_64",
       "marker_sha256": "$(digest d)",
       "runner_protocol": "mitosu.runner.v1",
+      "runner_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
       "runner_source_digest": "ghcr.io/mitosu-cloud/mitosurunner@sha256:$(digest e)",
       "tool_uid": 1000,
       "tool_gid": 1000,
@@ -149,6 +150,7 @@ cat >"$staging/oci-images.json" <<EOF
       "guest_target": "linux_x86_64",
       "marker_sha256": "$(digest 1)",
       "runner_protocol": "mitosu.runner.v1",
+      "runner_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
       "runner_source_digest": "ghcr.io/mitosu-cloud/mitosurunner@sha256:$(digest e)",
       "tool_uid": 1000,
       "tool_gid": 1000,
@@ -169,7 +171,26 @@ pack="$staging/pack"
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false \
   >/dev/null
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null
+# Exercise the release gate with a private copy of its reviewed source inputs.
+qualified="$staging/qualified-source"
+mkdir -p "$qualified"
+cp -R "$REPOSITORY_ROOT/scripts" "$REPOSITORY_ROOT/schemas" "$REPOSITORY_ROOT/locks" "$qualified/"
+gate_lock="$qualified/locks/runner.json"
+jq '.verified_transport = null' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null 2>&1; then
+  fail 'unqualified runner digest accepted'
+fi
+jq --arg profile "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" --arg digest "sha256:$(digest f)" \
+  '.verified_transport = $profile | .index_digest = $digest' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null 2>&1; then
+  fail 'workload from a different runner digest accepted'
+fi
+jq --arg digest "sha256:$(digest e)" '.index_digest = $digest' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+pass 'production requires the exact dual-architecture qualified runner digest'
+"$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null
 [[ $(jq -r '.schema_version' "$pack/manifest.json") == 2 ]] ||
   fail 'production assembler did not select schema version 2'
 [[ $(jq '[.oci_images[] | select(.attestation != null)] | length' "$pack/manifest.json") == 2 ]] ||
@@ -182,8 +203,8 @@ compressed_pack="$staging/compressed-production"
   --compression zstd \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false >/dev/null
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$compressed_pack" --github-release >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" --github-release >/dev/null 2>&1; then
+"$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$compressed_pack" --github-release >/dev/null
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" --github-release >/dev/null 2>&1; then
   fail 'GitHub Release validator accepted uncompressed source paths'
 fi
 pass 'production GitHub packs require compressed flat assets and preserve workload attestations'
@@ -193,7 +214,7 @@ missing_provenance_pack="$staging/missing-provenance"
   --output "$missing_provenance_pack" --pack-id fixture-missing-provenance-linux-x86_64 \
   --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+if "$qualified/scripts/validate-production-runtime-pack.sh" \
     --pack-dir "$missing_provenance_pack" >/dev/null 2>&1; then
   fail 'production validator accepted a driver without embedded-runtime provenance'
 fi
@@ -206,7 +227,7 @@ stale_provenance_pack="$staging/stale-provenance-pack"
   --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$stale_provenance" bin/openshell-driver-vm-provenance.json false >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+if "$qualified/scripts/validate-production-runtime-pack.sh" \
     --pack-dir "$stale_provenance_pack" >/dev/null 2>&1; then
   fail 'production validator accepted a mismatched embedded-runtime source commit'
 fi
@@ -224,7 +245,7 @@ pass 'candidate verifier rejects undeclared pack files'
 tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
 "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" \
   "$staging/candidate.tar.gz" "$staging/extracted"
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+"$qualified/scripts/validate-production-runtime-pack.sh" \
   --pack-dir "$staging/extracted/pack" >/dev/null
 [[ -x $staging/extracted/pack/bin/openshell-driver-vm ]] ||
   fail 'candidate extraction lost the driver executable bit'
@@ -311,6 +332,12 @@ pages_site="$staging/pages-site"
 pass 'Pages staging preserves prior signed packs beside the current release'
 
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
+awk '
+  /gh attestation verify/ { provenance = NR }
+  /verify-runner-images.py verify-pack/ { contents = NR }
+  /name: Revalidate, sign, and stage/ { signing = NR }
+  END { exit !(provenance > 0 && contents > provenance && signing > contents) }
+' "$workflow" || fail 'protected signing must verify provenance and packaged runner bytes'
 stage_workflow="$REPOSITORY_ROOT/.github/workflows/stage-runtime-pack-candidate.yml"
 publish_workflow="$REPOSITORY_ROOT/.github/workflows/self-hosted-publish.yml"
 control_workflow="$REPOSITORY_ROOT/.github/workflows/openshell-control-images.yml"

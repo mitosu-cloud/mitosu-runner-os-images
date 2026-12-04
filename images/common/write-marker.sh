@@ -15,8 +15,15 @@ umask 022
 : "${CAPABILITIES_JSON:?CAPABILITIES_JSON is required}"
 : "${TOOLCHAINS_JSON:?TOOLCHAINS_JSON is required}"
 
+runner_transport=$(/usr/local/bin/mitosurunner check-transport)
+[[ $runner_transport == Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s ]] || {
+  printf '%s\n' 'Runner failed hybrid transport qualification' >&2
+  exit 1
+}
+
 install -d -m 0755 /usr/share/mitosu
 jq -n \
+  --arg runner_transport "$runner_transport" \
   --arg image_id "$IMAGE_ID" \
   --arg distribution "$DISTRIBUTION" \
   --arg distribution_version "$DISTRIBUTION_VERSION" \
@@ -37,6 +44,7 @@ jq -n \
     architecture: $architecture,
     development_profile: $development_profile,
     runner_protocol: "mitosu.runner.v1",
+    runner_transport: $runner_transport,
     runner_source_digest: $runner_source_digest,
     tool_user: {name: "mitosu", uid: 1000, gid: 1000},
     capabilities: $capabilities,

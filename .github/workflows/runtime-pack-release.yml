@@ -193,6 +193,7 @@ jobs:
             gh attestation verify "oci://$reference" \
               --owner mitosu-cloud
           done < <(jq -er '.oci_images[].reference' "$pack/manifest.json")
+          python3 ./scripts/verify-runner-images.py verify-pack "$pack"
           cleanup_registry
           trap - EXIT
 
