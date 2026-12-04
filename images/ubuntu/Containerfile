@@ -76,6 +76,7 @@ LABEL org.opencontainers.image.title="${IMAGE_ID}" \
       dev.mitosu.runner.digest="${RUNNER_SOURCE_DIGEST}" \
       dev.mitosu.lock.digest="${LOCK_DIGEST}"
 
+WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/mitosurunner"]
 
 FROM common AS node
