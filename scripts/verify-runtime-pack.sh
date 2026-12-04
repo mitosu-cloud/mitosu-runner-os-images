@@ -6,10 +6,12 @@ umask 077
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=scripts/lib/runtime-pack-pq.sh
+source "$SCRIPT_DIR/lib/runtime-pack-pq.sh"
 
 usage() {
   cat <<'EOF'
-usage: verify-runtime-pack.sh --pack-dir DIRECTORY [--public-key LOWERCASE-HEX]
+usage: verify-runtime-pack.sh --pack-dir DIRECTORY [--public-key LOWERCASE-HEX] [--ml-dsa-87-public-key DER-FILE]
 
 If --public-key is omitted, ed25519-public-key.hex is read from the pack.
 EOF
@@ -17,6 +19,7 @@ EOF
 
 pack_dir=
 public_key_hex=
+pq_public=${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-}
 
 while (($# > 0)); do
   case "$1" in
@@ -25,8 +28,13 @@ while (($# > 0)); do
       pack_dir=$2
       shift 2
       ;;
+    --ml-dsa-87-public-key)
+      [[ -n ${2:-} ]] || die '--ml-dsa-87-public-key requires a file'
+      pq_public=$2
+      shift 2
+      ;;
     --public-key)
-      (($# >= 2)) || die '--public-key requires a value'
+      [[ -n ${2:-} ]] || die '--public-key requires a value'
       public_key_hex=$2
       shift 2
       ;;
@@ -84,6 +92,18 @@ openssl pkeyutl -verify -rawin -pubin -keyform DER \
   -inkey "$public_der" \
   -sigfile "$signature_raw" \
   -in "$pack_dir/manifest.json" >/dev/null || die 'manifest Ed25519 signature is invalid'
+
+pq_signature="$pack_dir/manifest.ml-dsa-87.sig"
+if [[ -n $pq_public || -e $pq_signature || -L $pq_signature ]]; then
+  [[ -n $pq_public ]] || die 'dual-signed pack requires an independently supplied ML-DSA-87 public key'
+  require_runtime_pack_pq_key "$pq_public"
+  case "$(realpath -e -- "$pq_public")" in "$pack_dir"/*) die 'ML-DSA-87 trust root must be outside the pack' ;; esac
+  [[ -f $pq_signature && ! -L $pq_signature && $(wc -c <"$pq_signature") -eq 4627 ]] ||
+    die 'missing or invalid ML-DSA-87 signature'
+  runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
+  openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$pq_public" -sigfile "$pq_signature" -in "$staging/pq.msg" >/dev/null ||
+    die 'manifest ML-DSA-87 signature is invalid'
+fi
 
 manifest_sha256=$(sha256_file "$pack_dir/manifest.json")
 pack_id=$(jq -er '.pack_id' "$pack_dir/manifest.json")

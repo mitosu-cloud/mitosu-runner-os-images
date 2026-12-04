@@ -10,7 +10,7 @@ import stat
 import subprocess
 
 MAX_PACK_BYTES = 32 * 1024**3
-CONTROLS = {"manifest.json", "manifest.sig", "complete", "ed25519-public-key.hex", "release-handoff.json"}
+CONTROLS = {"manifest.json", "manifest.sig", "manifest.ml-dsa-87.sig", "complete", "ed25519-public-key.hex", "release-handoff.json"}
 
 
 def fail(message):
@@ -66,7 +66,7 @@ def main():
     expected = {"manifest.json"}
     if args.signed:
         expected.add("manifest.sig")
-        expected.update(name for name in ["ed25519-public-key.hex", "release-handoff.json"] if (args.pack / name).exists())
+        expected.update(name for name in ["ed25519-public-key.hex", "release-handoff.json", "manifest.ml-dsa-87.sig"] if (args.pack / name).exists())
     for item in artifacts:
         download = item.get("transport", item)
         relative = download["path"]

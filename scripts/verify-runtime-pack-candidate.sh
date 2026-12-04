@@ -56,7 +56,7 @@ if [[ $signed == true ]]; then
   [[ -f $pack_dir/manifest.sig && ! -L $pack_dir/manifest.sig ]] ||
     die 'manifest.sig is missing or unsafe'
 else
-  for control_file in manifest.sig ed25519-public-key.hex release-handoff.json complete; do
+  for control_file in manifest.sig manifest.ml-dsa-87.sig ed25519-public-key.hex release-handoff.json complete; do
     [[ ! -e $pack_dir/$control_file ]] ||
       die "unsigned runtime-pack candidate contains $control_file"
   done

@@ -6,13 +6,15 @@ umask 077
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
+# shellcheck source=scripts/lib/runtime-pack-pq.sh
+source "$SCRIPT_DIR/lib/runtime-pack-pq.sh"
 
 usage() {
   cat <<'EOF'
 usage: sign-runtime-pack.sh \
   --pack-dir DIRECTORY \
   --private-key ED25519-PEM \
-  --source HTTPS-DIRECTORY-URL|ABSOLUTE-DIRECTORY
+  --source HTTPS-DIRECTORY-URL|ABSOLUTE-DIRECTORY [--ml-dsa-87-private-key FILE]
 
 Writes manifest.sig, ed25519-public-key.hex, and release-handoff.json without
 ever copying the private key into the runtime pack.
@@ -21,6 +23,7 @@ EOF
 
 pack_dir=
 private_key=
+pq_private=
 source_value=
 
 while (($# > 0)); do
@@ -33,6 +36,11 @@ while (($# > 0)); do
     --private-key)
       (($# >= 2)) || die '--private-key requires a value'
       private_key=$2
+      shift 2
+      ;;
+    --ml-dsa-87-private-key)
+      [[ -n ${2:-} ]] || die '--ml-dsa-87-private-key requires a file'
+      pq_private=$2
       shift 2
       ;;
     --source)
@@ -66,8 +74,19 @@ case "$private_key" in
   "$pack_dir"/*) die '--private-key must be outside the runtime pack' ;;
 esac
 [[ -f $pack_dir/manifest.json && ! -L $pack_dir/manifest.json ]] || die 'manifest.json is missing or unsafe'
-for output_name in manifest.sig ed25519-public-key.hex release-handoff.json; do
-  [[ ! -e $pack_dir/$output_name ]] || die "refusing to overwrite $pack_dir/$output_name"
+if [[ -n ${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-} && -z $pq_private ]]; then
+  die 'a pinned runtime-pack signing policy requires the ML-DSA-87 signing key'
+fi
+if [[ -n $pq_private ]]; then
+  [[ -f $pq_private && ! -L $pq_private ]] || die 'invalid ML-DSA-87 signing key file'
+  pq_private=$(realpath -e -- "$pq_private")
+  case "$pq_private" in "$pack_dir"/*) die 'ML-DSA-87 signing key must be outside the pack' ;; esac
+fi
+lock="${pack_dir}.signing-lock"
+mkdir -- "$lock" || die 'another signer holds the runtime-pack lock'
+trap 'rmdir -- "$lock"' EXIT
+for output_name in manifest.sig manifest.ml-dsa-87.sig ed25519-public-key.hex release-handoff.json; do
+  [[ ! -e $pack_dir/$output_name && ! -L $pack_dir/$output_name ]] || die "refusing to overwrite $pack_dir/$output_name"
 done
 
 "$SCRIPT_DIR/verify-runtime-pack-candidate.sh" --pack-dir "$pack_dir" >/dev/null
@@ -79,10 +98,12 @@ cleanup() {
   rm -rf -- "$staging"
   if [[ $outputs_installed == true ]]; then
     rm -f -- \
+      "$pack_dir/manifest.ml-dsa-87.sig" \
       "$pack_dir/manifest.sig" \
       "$pack_dir/ed25519-public-key.hex" \
       "$pack_dir/release-handoff.json"
   fi
+  rmdir -- "$lock"
 }
 trap cleanup EXIT
 public_der="$staging/public.der"
@@ -139,14 +160,32 @@ jq -S -n \
   }' >"$staging/release-handoff.json"
 validate_json_schema "$REPOSITORY_ROOT/schemas/release-handoff.schema.json" "$staging/release-handoff.json"
 
+verify_options=(--public-key "$public_key_hex")
+if [[ -n $pq_private ]]; then
+  openssl pkey -in "$pq_private" -pubout -outform DER -out "$staging/pq.der"
+  require_runtime_pack_pq_key "$staging/pq.der"
+  if [[ -n ${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-} ]]; then
+    require_runtime_pack_pq_key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
+    cmp -s -- "$staging/pq.der" "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY" ||
+      die 'ML-DSA-87 signing key differs from the pinned release key'
+  fi
+  runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
+  openssl pkeyutl -sign -rawin -inkey "$pq_private" -in "$staging/pq.msg" -out "$staging/manifest.ml-dsa-87.sig"
+  verify_options+=(--ml-dsa-87-public-key "$staging/pq.der")
+fi
+
+outputs_installed=true
+if [[ -n $pq_private ]]; then
+  install -m 0444 -- "$staging/manifest.ml-dsa-87.sig" "$pack_dir/manifest.ml-dsa-87.sig"
+fi
 install -m 0444 -- "$staging/manifest.sig" "$pack_dir/manifest.sig"
 install -m 0444 -- "$staging/ed25519-public-key.hex" "$pack_dir/ed25519-public-key.hex"
 install -m 0444 -- "$staging/release-handoff.json" "$pack_dir/release-handoff.json"
-outputs_installed=true
 "$SCRIPT_DIR/verify-runtime-pack.sh" \
   --pack-dir "$pack_dir" \
-  --public-key "$public_key_hex" >/dev/null
+  "${verify_options[@]}" >/dev/null
 outputs_installed=false
 rm -rf -- "$staging"
+rmdir -- "$lock"
 trap - EXIT
 cat "$pack_dir/release-handoff.json"

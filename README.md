@@ -204,6 +204,10 @@ See the
 [release policy](docs/release.md) for environment setup, publication gates,
 and key handling.
 
+A release can also carry a detached ML-DSA-87 signature in `manifest.ml-dsa-87.sig`. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY` to the independently provisioned DER SubjectPublicKeyInfo file. Pass `PQ_SIGNING_KEY=/protected/path/to/pq.pem` to `make sign-runtime-pack`. Use OpenSSL 3.5 or later with ML-DSA-87 enabled. The signing and publishing jobs use the repository variable `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` for the public DER. The protected signing environment supplies `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`. Configure the public pin in both jobs’ scope before issuing dual-signed releases. Set the repository variable `MITOSU_REQUIRE_PQ_RUNTIME_PACK=true` to reject releases if the pin is missing.
+
+The binary sidecar is exactly 4,627 bytes. It signs the ASCII bytes of `mitosu-runtime-pack-manifest-v1`, one zero byte and the exact `manifest.json` bytes using pure ML-DSA with an empty context. The existing Ed25519 signature and independently pinned manifest digest still apply. Distribute the new public root to consumers through their trusted deployment before enabling enforcement. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Public-key encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
+
 See [architecture](docs/architecture.md),
 [adding an image](docs/adding-an-image.md), and
 [release policy](docs/release.md) for the contracts that future build phases

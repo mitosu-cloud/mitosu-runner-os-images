@@ -77,7 +77,7 @@ mapfile -t layers < <(jq -r '.layers[].digest' "$manifest_path")
 resolver_found=false
 for ((layer_index=${#layers[@]} - 1; layer_index >= 0; layer_index--)); do
   layer_path="$layout_directory/blobs/sha256/${layers[$layer_index]#sha256:}"
-  if tar -tf "$layer_path" | grep -Eq '(^|\./)etc/\.wh\.resolv\.conf$'; then
+  if tar -tf "$layer_path" | grep -E '(^|\./)etc/\.wh\.resolv\.conf$' >/dev/null; then
     die 'resolver is absent from the effective image root filesystem'
   fi
   resolver_path=$(tar -tf "$layer_path" | grep -E '(^|\./)etc/resolv\.conf$' | tail -n 1 || true)
