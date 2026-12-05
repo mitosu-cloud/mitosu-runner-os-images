@@ -223,6 +223,13 @@ jobs:
             actual=$(docker run --rm --pull always --platform "linux/$ARCHITECTURE" --network none --read-only --cap-drop ALL \
               --security-opt no-new-privileges "$repository@$digest" --version)
             [[ "$actual" == "openshell-$component "*"+g$SOURCE_SHA" ]]
+            (
+              set -euo pipefail
+              container=$(docker create --platform "linux/$ARCHITECTURE" "$repository@$digest")
+              trap 'docker rm "$container" >/dev/null' EXIT
+              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE/openshell-$component"
+              docker cp "$container:/openshell-$component" - | tar -xO | cmp - "$tested"
+            )
             printf '%s\n' "$digest" > "$RUNNER_TEMP/control-digests/$component"
           done
 
