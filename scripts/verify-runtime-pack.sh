@@ -13,12 +13,13 @@ usage() {
   cat <<'EOF'
 usage: verify-runtime-pack.sh --pack-dir DIRECTORY [--public-key LOWERCASE-HEX] [--ml-dsa-87-public-key DER-FILE]
 
-If --public-key is omitted, ed25519-public-key.hex is read from the pack.
+Supply the approved ML-DSA-87 DER key with the option or MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY.
+The Ed25519 pin defaults to MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX or the reviewed release key.
 EOF
 }
 
 pack_dir=
-public_key_hex=
+public_key_hex=${MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX:-}
 pq_public=${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-}
 
 while (($# > 0)); do
@@ -61,9 +62,13 @@ for control_file in manifest.json manifest.sig; do
     die "$control_file is missing or unsafe"
 done
 if [[ -z $public_key_hex ]]; then
+  public_key_hex=$(<"$REPOSITORY_ROOT/release/runtime-pack-ed25519-public-key.hex")
+fi
+if [[ -e $pack_dir/ed25519-public-key.hex || -L $pack_dir/ed25519-public-key.hex ]]; then
   [[ -f $pack_dir/ed25519-public-key.hex && ! -L $pack_dir/ed25519-public-key.hex ]] ||
-    die 'ed25519-public-key.hex is missing or unsafe'
-  public_key_hex=$(<"$pack_dir/ed25519-public-key.hex")
+    die 'ed25519-public-key.hex is unsafe'
+  [[ $(<"$pack_dir/ed25519-public-key.hex") == "$public_key_hex" ]] ||
+    die 'bundled Ed25519 key differs from the approved key'
 fi
 [[ $public_key_hex =~ ^[a-f0-9]{64}$ ]] || die 'Ed25519 public key must be 64 lowercase hexadecimal characters'
 
@@ -94,16 +99,14 @@ openssl pkeyutl -verify -rawin -pubin -keyform DER \
   -in "$pack_dir/manifest.json" >/dev/null || die 'manifest Ed25519 signature is invalid'
 
 pq_signature="$pack_dir/manifest.ml-dsa-87.sig"
-if [[ -n $pq_public || -e $pq_signature || -L $pq_signature ]]; then
-  [[ -n $pq_public ]] || die 'dual-signed pack requires an independently supplied ML-DSA-87 public key'
-  require_runtime_pack_pq_key "$pq_public"
-  case "$(realpath -e -- "$pq_public")" in "$pack_dir"/*) die 'ML-DSA-87 trust root must be outside the pack' ;; esac
-  [[ -f $pq_signature && ! -L $pq_signature && $(wc -c <"$pq_signature") -eq 4627 ]] ||
-    die 'missing or invalid ML-DSA-87 signature'
-  runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
-  openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$pq_public" -sigfile "$pq_signature" -in "$staging/pq.msg" >/dev/null ||
-    die 'manifest ML-DSA-87 signature is invalid'
-fi
+[[ -n $pq_public ]] || die 'dual-signed pack requires an independently supplied ML-DSA-87 public key'
+require_runtime_pack_pq_key "$pq_public"
+case "$(realpath -e -- "$pq_public")" in "$pack_dir"/*) die 'ML-DSA-87 trust root must be outside the pack' ;; esac
+[[ -f $pq_signature && ! -L $pq_signature && $(wc -c <"$pq_signature") -eq 4627 ]] ||
+  die 'missing or invalid ML-DSA-87 signature'
+runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
+openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$pq_public" -sigfile "$pq_signature" -in "$staging/pq.msg" >/dev/null ||
+  die 'manifest ML-DSA-87 signature is invalid'
 
 manifest_sha256=$(sha256_file "$pack_dir/manifest.json")
 pack_id=$(jq -er '.pack_id' "$pack_dir/manifest.json")

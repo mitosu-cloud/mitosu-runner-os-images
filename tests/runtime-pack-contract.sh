@@ -26,6 +26,9 @@ printf 'fixture kernel bytes\n' >"$staging/vmlinux"
 printf '#!/bin/sh\nprintf "mitosurunner fixture\\n"\n' >"$staging/mitosurunner"
 chmod 0755 -- "$staging/mitosurunner"
 openssl genpkey -algorithm ED25519 -out "$staging/signing-key.pem" 2>/dev/null
+openssl pkey -in "$staging/signing-key.pem" -pubout -outform DER -out "$staging/ed.der"
+MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX=$(tail -c 32 "$staging/ed.der" | od -An -v -tx1 | tr -d '[:space:]')
+export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX
 chmod 0600 -- "$staging/signing-key.pem"
 
 pack="$staging/apple-container-test-pack"
@@ -38,47 +41,57 @@ tool_image="ghcr.io/mitosu-cloud/runner-os-test@sha256:$(printf '2%.0s' {1..64})
   --runner "$staging/mitosurunner" \
   --initfs "$initfs" \
   --tool-image "$tool_image" >/dev/null
-if [[ $(openssl list -signature-algorithms) == *ML-DSA-87* ]]; then
-  pq_pack="$staging/dual-pack"
-  cp -a -- "$pack" "$pq_pack"
-  openssl genpkey -algorithm ML-DSA-87 -out "$staging/pq.pem"
-  openssl pkey -in "$staging/pq.pem" -pubout -outform DER -out "$staging/pq.der"
-  openssl genpkey -algorithm ML-DSA-87 -out "$staging/other.pem"
-  openssl pkey -in "$staging/other.pem" -pubout -outform DER -out "$staging/other.der"
-  if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/other.der" \
-    "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pq_pack" \
-    --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" --source "$pq_pack" >/dev/null 2>&1; then
-    fail 'signer accepted a private key different from the pinned public key'
-  fi
-  [[ ! -e $pq_pack/manifest.sig && ! -e $pq_pack/manifest.ml-dsa-87.sig && ! -e $pq_pack.signing-lock ]] ||
-    fail 'failed signing attempt left partial output or a lock'
-  MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
-    "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pq_pack" \
-    --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" --source "$pq_pack" >/dev/null
-  check_pq=("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/pq.der")
-  "${check_pq[@]}" >/dev/null
-  if "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/other.der" >/dev/null 2>&1; then
-    fail 'unexpected ML-DSA-87 trust root accepted'
-  fi
-  mv -- "$pq_pack/manifest.ml-dsa-87.sig" "$staging/saved.sig"
-  if "${check_pq[@]}" >/dev/null 2>&1; then fail 'missing ML-DSA-87 signature accepted'; fi
-  openssl pkeyutl -sign -rawin -inkey "$staging/pq.pem" -in "$pq_pack/manifest.json" -out "$pq_pack/manifest.ml-dsa-87.sig"
-  if "${check_pq[@]}" >/dev/null 2>&1; then fail 'signature without runtime-pack domain accepted'; fi
-  mv -f -- "$staging/saved.sig" "$pq_pack/manifest.ml-dsa-87.sig"
-  "${check_pq[@]}" >/dev/null
-  pass 'dual runtime-pack signatures require the independently pinned keys and signing domain'
+pq_pack="$staging/dual-pack"
+cp -a -- "$pack" "$pq_pack"
+openssl genpkey -algorithm ML-DSA-87 -out "$staging/pq.pem"
+openssl pkey -in "$staging/pq.pem" -pubout -outform DER -out "$staging/pq.der"
+openssl genpkey -algorithm ML-DSA-87 -out "$staging/other.pem"
+openssl pkey -in "$staging/other.pem" -pubout -outform DER -out "$staging/other.der"
+if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/other.der" \
+  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pq_pack" \
+  --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" --source "$pq_pack" >/dev/null 2>&1; then
+  fail 'signer accepted a private key different from the pinned public key'
 fi
+[[ ! -e $pq_pack/manifest.sig && ! -e $pq_pack/manifest.ml-dsa-87.sig && ! -e $pq_pack.signing-lock ]] ||
+  fail 'failed signing attempt left partial output or a lock'
+MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pq_pack" \
+  --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" --source "$pq_pack" >/dev/null
+check_pq=("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/pq.der")
+"${check_pq[@]}" >/dev/null
+if "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/other.der" >/dev/null 2>&1; then
+  fail 'unexpected ML-DSA-87 trust root accepted'
+fi
+mv -- "$pq_pack/manifest.ml-dsa-87.sig" "$staging/saved.sig"
+if "${check_pq[@]}" >/dev/null 2>&1; then fail 'missing ML-DSA-87 signature accepted'; fi
+openssl pkeyutl -sign -rawin -inkey "$staging/pq.pem" -in "$pq_pack/manifest.json" -out "$pq_pack/manifest.ml-dsa-87.sig"
+if "${check_pq[@]}" >/dev/null 2>&1; then fail 'signature without runtime-pack domain accepted'; fi
+mv -f -- "$staging/saved.sig" "$pq_pack/manifest.ml-dsa-87.sig"
+"${check_pq[@]}" >/dev/null
+pass 'dual runtime-pack signatures require the independently pinned keys and signing domain'
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der"
+if (unset MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY; "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pack" --private-key "$staging/signing-key.pem" --source "$pack") >/dev/null 2>&1; then
+  fail 'signing succeeded without an ML-DSA-87 private key'
+fi
+if (unset MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY; "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack") >/dev/null 2>&1; then
+  fail 'verification accepted a pack without an approved ML-DSA-87 pin'
+fi
+mv -- "$pq_pack/manifest.ml-dsa-87.sig" "$staging/saved.sig"
+if (unset MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY; "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack") >/dev/null 2>&1; then
+  fail 'classical-only runtime pack accepted with the PQ policy unset'
+fi
+mv -- "$staging/saved.sig" "$pq_pack/manifest.ml-dsa-87.sig"
 https_pack="$staging/apple-container-https-pack"
 unsafe_pack="$staging/apple-container-unsafe-pack"
 cp -a -- "$pack" "$https_pack"
 cp -a -- "$pack" "$unsafe_pack"
 "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
   --pack-dir "$pack" \
-  --private-key "$staging/signing-key.pem" \
+  --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
   --source "$pack" >/dev/null
 "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
   --pack-dir "$https_pack" \
-  --private-key "$staging/signing-key.pem" \
+  --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
   --source 'https://downloads.example/mitosu/apple-container-test-aarch64/' >/dev/null
 
 validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$pack/manifest.json"
@@ -104,7 +117,7 @@ pass 'runtime pack generation, signing, and handoff verification pass'
 cp -- "$staging/signing-key.pem" "$unsafe_pack/signing-key.pem"
 if "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
     --pack-dir "$unsafe_pack" \
-    --private-key "$unsafe_pack/signing-key.pem" \
+    --private-key "$unsafe_pack/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
     --source "$unsafe_pack" \
     >"$staging/unsafe-key.stdout" 2>"$staging/unsafe-key.stderr"; then
   fail 'signer accepted a private key stored inside the runtime pack'

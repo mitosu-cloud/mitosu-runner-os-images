@@ -191,11 +191,14 @@ make runtime-pack \
   TOOL_IMAGE=ghcr.io/example/tool-image@sha256:<digest> \
   IMAGE_SET=/absolute/path/to/image-set.json
 
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY=/protected/path/to/pq-public.der
 make sign-runtime-pack \
+  PQ_SIGNING_KEY=/protected/path/to/pq-private.pem \
   RUNTIME_PACK_DIR=/tmp/mitosu-runner-os-images/runtime-packs/apple-container-0.41.0-arm64 \
   SIGNING_KEY=/protected/path/to/ed25519-private-key.pem \
   RUNTIME_PACK_SOURCE=/absolute/installed/release/directory
 
+export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX='REPLACE_WITH_APPROVED_64_HEX_CHARACTERS'
 make verify-runtime-pack \
   RUNTIME_PACK_DIR=/tmp/mitosu-runner-os-images/runtime-packs/apple-container-0.41.0-arm64
 ```
@@ -219,9 +222,9 @@ See the
 [release policy](docs/release.md) for environment setup, publication gates,
 and key handling.
 
-A release can also carry a detached ML-DSA-87 signature in `manifest.ml-dsa-87.sig`. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY` to the independently provisioned DER SubjectPublicKeyInfo file. Pass `PQ_SIGNING_KEY=/protected/path/to/pq.pem` to `make sign-runtime-pack`. Use OpenSSL 3.5 or later with ML-DSA-87 enabled. The signing and publishing jobs use the repository variable `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` for the public DER. The protected signing environment supplies `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`. Configure the public pin in both jobs’ scope before issuing dual-signed releases. Set the repository variable `MITOSU_REQUIRE_PQ_RUNTIME_PACK=true` to reject releases if the pin is missing.
+Every signed release carries a detached ML-DSA-87 signature in `manifest.ml-dsa-87.sig`. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY` to the independently provisioned DER SubjectPublicKeyInfo file. Pass `PQ_SIGNING_KEY=/protected/path/to/pq.pem` to `make sign-runtime-pack`. Use OpenSSL 3.5 or later with ML-DSA-87 enabled. The signing and publishing jobs use the repository variable `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` for the public DER. The protected signing environment supplies `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`. Provision the public pin in both jobs before issuing a release. Signing and publication both require it.
 
-The binary sidecar is exactly 4,627 bytes. It signs the ASCII bytes of `mitosu-runtime-pack-manifest-v1`, one zero byte and the exact `manifest.json` bytes using pure ML-DSA with an empty context. The existing Ed25519 signature and independently pinned manifest digest still apply. Distribute the new public root to consumers through their trusted deployment before enabling enforcement. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Public-key encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
+The binary sidecar is exactly 4,627 bytes. It signs the ASCII bytes of `mitosu-runtime-pack-manifest-v1`, one zero byte and the exact `manifest.json` bytes using pure ML-DSA with an empty context. The existing Ed25519 signature and independently pinned manifest digest still apply. Distribute the new public root to consumers through their trusted deployment before first use. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Public-key encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
 
 See [architecture](docs/architecture.md),
 [adding an image](docs/adding-an-image.md), and

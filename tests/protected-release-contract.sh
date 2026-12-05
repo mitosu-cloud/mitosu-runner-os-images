@@ -287,6 +287,9 @@ fi
 pass 'draft candidate staging authenticates only exact same-repository GitHub asset URLs'
 
 
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der"
+openssl genpkey -algorithm ML-DSA-87 -out "$staging/pq.pem"
+openssl pkey -in "$staging/pq.pem" -pubout -outform DER -out "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
 openssl genpkey -algorithm ED25519 -out "$staging/pages-signing-key.pem" 2>/dev/null
 prior_pack="$staging/prior-pack"
 current_pack="$staging/current-pack"
@@ -305,7 +308,7 @@ for pages_pack_id in pages-prior-linux-x86_64 pages-current-linux-x86_64; do
     >/dev/null
   "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
     --pack-dir "$pages_pack" \
-    --private-key "$staging/pages-signing-key.pem" \
+    --private-key "$staging/pages-signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
     --source "https://mitosu-cloud.github.io/mitosu-runner-os-images/runtime-packs/$pages_pack_id/" \
     >/dev/null
 done

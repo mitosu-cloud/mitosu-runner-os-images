@@ -53,8 +53,10 @@ pack_dir=$(realpath -e -- "$pack_dir")
 validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$pack_dir/manifest.json"
 
 if [[ $signed == true ]]; then
-  [[ -f $pack_dir/manifest.sig && ! -L $pack_dir/manifest.sig ]] ||
-    die 'manifest.sig is missing or unsafe'
+  for control_file in manifest.sig manifest.ml-dsa-87.sig; do
+    [[ -f $pack_dir/$control_file && ! -L $pack_dir/$control_file ]] ||
+      die "$control_file is missing or unsafe"
+  done
 else
   for control_file in manifest.sig manifest.ml-dsa-87.sig ed25519-public-key.hex release-handoff.json complete; do
     [[ ! -e $pack_dir/$control_file ]] ||

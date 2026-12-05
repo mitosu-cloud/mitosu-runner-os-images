@@ -26,6 +26,8 @@ The runtime-pack scripts implement the byte-level contract consumed by
 
 - `manifest.json` is validated against
   `schemas/runtime-pack.schema.json` before signing;
+- `manifest.ml-dsa-87.sig` is a 4,627-byte ML-DSA-87 signature over
+  `mitosu-runtime-pack-manifest-v1`, a zero byte, and the exact manifest bytes.
 - `manifest.sig` is the lowercase-hex Ed25519 signature over the exact
   `manifest.json` bytes, without prehashing or JSON reformatting;
 - every bundled artifact has a measured size, SHA-256, portable path, and
@@ -94,13 +96,15 @@ branch. The current single-maintainer environment requires `edhemphill` and
 allows self-review; after a second trusted reviewer or team is added, prevent
 self-review to obtain a two-person release gate. Enable immutable releases in the repository
 settings so published tags and assets cannot be changed or deleted. The
-workflow checks that setting before it accepts a candidate. Add this environment
-secret:
+workflow checks that setting before it accepts a candidate. Provision both signing secrets in the protected environment.
 
 - environment secret `MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM`, containing one
   persistent Ed25519 private key in PEM form.
+- environment secret `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`, containing the independently generated ML-DSA-87 private key in PEM form.
 
-The corresponding raw 32-byte public key is checked in as 64 lowercase
+The signing and publication hosts require OpenSSL with ML-DSA-87 support. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` in both jobs to the base64-encoded DER SubjectPublicKeyInfo of the approved ML-DSA-87 public key. Provision that public key in the consuming daemon build.
+
+The raw 32-byte Ed25519 public key is checked in as 64 lowercase
 hexadecimal characters at `release/runtime-pack-ed25519-public-key.hex`. Changing
 the trust pin therefore requires source review and a new exact source revision;
 an environment administrator cannot silently replace the private key and pin
@@ -127,7 +131,7 @@ signing job writes it to a mode-`0600` temporary file, unsets the environment
 value, signs after all manifest bytes are final, checks the derived public key
 against the source-controlled public-key pin, and removes the file before
 packaging. Public outputs contain only `manifest.json`, `ed25519-public-key.hex`,
-`manifest.sig`, `release-handoff.json`, compressed payloads and `SHA256SUMS`.
+`manifest.sig`, `manifest.ml-dsa-87.sig`, `release-handoff.json`, compressed payloads and `SHA256SUMS`.
 
 Establishing or rotating the official key requires an application release
 decision because each deployed runtime-pack configuration pins both the public

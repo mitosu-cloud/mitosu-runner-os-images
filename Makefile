@@ -111,7 +111,7 @@ sign-runtime-pack:
 	@./scripts/sign-runtime-pack.sh \
 	  --pack-dir "$(RUNTIME_PACK_DIR)" \
 	  --private-key "$(SIGNING_KEY)" \
-	  --source "$(RUNTIME_PACK_SOURCE)" $(if $(PQ_SIGNING_KEY),--ml-dsa-87-private-key "$(PQ_SIGNING_KEY)")
+	  --source "$(RUNTIME_PACK_SOURCE)" --ml-dsa-87-private-key "$(PQ_SIGNING_KEY)"
 
 verify-runtime-pack:
 	@test -n "$(RUNTIME_PACK_DIR)" || { echo 'error: set RUNTIME_PACK_DIR' >&2; exit 2; }

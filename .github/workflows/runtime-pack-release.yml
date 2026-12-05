@@ -206,7 +206,6 @@ jobs:
           SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM }}
           PQ_SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM }}
           PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
-          REQUIRE_PQ_RUNTIME_PACK: ${{ vars.MITOSU_REQUIRE_PQ_RUNTIME_PACK }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
         run: |
           expected_public_key=$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)
@@ -227,22 +226,15 @@ jobs:
           (umask 077; printf '%s\n' "$SIGNING_KEY_PEM" > "$key_file")
           signing=(--pack-dir "$pack" --private-key "$key_file" --source "$SOURCE_BASE_URL")
           verification=(--pack-dir "$pack" --public-key "$expected_public_key")
-          case "$REQUIRE_PQ_RUNTIME_PACK" in
-            true) test -n "$PQ_PIN_B64" || { echo 'Missing required ML-DSA-87 pin.' >&2; exit 1; } ;;
-            false|'') ;;
-            *) echo 'Invalid runtime-pack signature policy.' >&2; exit 1 ;;
-          esac
-          if [[ -n $PQ_PIN_B64 || -n $PQ_SIGNING_KEY_PEM ]]; then
-            [[ -n $PQ_PIN_B64 && -n $PQ_SIGNING_KEY_PEM ]] || {
-              echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
-              exit 1
-            }
-            export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$RUNNER_TEMP/runtime-pack-pq-public.der"
-            printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
-            (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
-            signing+=(--ml-dsa-87-private-key "$pq_key_file")
-            verification+=(--ml-dsa-87-public-key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY")
-          fi
+          [[ -n $PQ_PIN_B64 && -n $PQ_SIGNING_KEY_PEM ]] || {
+            echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
+            exit 1
+          }
+          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$RUNNER_TEMP/runtime-pack-pq-public.der"
+          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
+          (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
+          signing+=(--ml-dsa-87-private-key "$pq_key_file")
+          verification+=(--ml-dsa-87-public-key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY")
           unset SIGNING_KEY_PEM PQ_SIGNING_KEY_PEM
           ./scripts/sign-runtime-pack.sh "${signing[@]}" >/dev/null
           cleanup_key
@@ -303,7 +295,6 @@ jobs:
       - name: Reverify signed release bytes
         env:
           PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
-          REQUIRE_PQ_RUNTIME_PACK: ${{ vars.MITOSU_REQUIRE_PQ_RUNTIME_PACK }}
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
@@ -313,16 +304,10 @@ jobs:
           cp -- "$RELEASE_DIR/"* "$RUNNER_TEMP/signed-pack/"
           rm -- "$RUNNER_TEMP/signed-pack/SHA256SUMS"
           verification=(--pack-dir "$RUNNER_TEMP/signed-pack" --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)")
-          case "$REQUIRE_PQ_RUNTIME_PACK" in
-            true) test -n "$PQ_PIN_B64" || { echo 'Missing required ML-DSA-87 pin.' >&2; exit 1; } ;;
-            false|'') ;;
-            *) echo 'Invalid runtime-pack signature policy.' >&2; exit 1 ;;
-          esac
-          if [[ -n $PQ_PIN_B64 ]]; then
-            pin="$RUNNER_TEMP/runtime-pack-pq-public.der"
-            printf '%s' "$PQ_PIN_B64" | base64 --decode > "$pin"
-            verification+=(--ml-dsa-87-public-key "$pin")
-          fi
+          [[ -n $PQ_PIN_B64 ]] || { echo 'Missing required ML-DSA-87 pin.' >&2; exit 1; }
+          pin="$RUNNER_TEMP/runtime-pack-pq-public.der"
+          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$pin"
+          verification+=(--ml-dsa-87-public-key "$pin")
           ./scripts/verify-runtime-pack.sh "${verification[@]}"
 
       - name: Install pinned GitHub CLI

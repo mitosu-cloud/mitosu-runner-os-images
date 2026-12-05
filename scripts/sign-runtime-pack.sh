@@ -14,9 +14,9 @@ usage() {
 usage: sign-runtime-pack.sh \
   --pack-dir DIRECTORY \
   --private-key ED25519-PEM \
-  --source HTTPS-DIRECTORY-URL|ABSOLUTE-DIRECTORY [--ml-dsa-87-private-key FILE]
+  --source HTTPS-DIRECTORY-URL|ABSOLUTE-DIRECTORY --ml-dsa-87-private-key FILE
 
-Writes manifest.sig, ed25519-public-key.hex, and release-handoff.json without
+Writes manifest.sig, manifest.ml-dsa-87.sig, ed25519-public-key.hex, and release-handoff.json without
 ever copying the private key into the runtime pack.
 EOF
 }
@@ -74,14 +74,14 @@ case "$private_key" in
   "$pack_dir"/*) die '--private-key must be outside the runtime pack' ;;
 esac
 [[ -f $pack_dir/manifest.json && ! -L $pack_dir/manifest.json ]] || die 'manifest.json is missing or unsafe'
-if [[ -n ${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-} && -z $pq_private ]]; then
-  die 'a pinned runtime-pack signing policy requires the ML-DSA-87 signing key'
-fi
-if [[ -n $pq_private ]]; then
-  [[ -f $pq_private && ! -L $pq_private ]] || die 'invalid ML-DSA-87 signing key file'
-  pq_private=$(realpath -e -- "$pq_private")
-  case "$pq_private" in "$pack_dir"/*) die 'ML-DSA-87 signing key must be outside the pack' ;; esac
-fi
+[[ -n $pq_private ]] || die '--ml-dsa-87-private-key is required'
+[[ -f $pq_private && ! -L $pq_private ]] || die 'invalid ML-DSA-87 signing key file'
+pq_private=$(realpath -e -- "$pq_private")
+case "$pq_private" in "$pack_dir"/*) die 'ML-DSA-87 signing key must be outside the pack' ;; esac
+pq_public=${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-}
+[[ -n $pq_public ]] || die 'supply the approved ML-DSA-87 public key before signing'
+require_runtime_pack_pq_key "$pq_public"
+case "$(realpath -e -- "$pq_public")" in "$pack_dir"/*) die 'ML-DSA-87 trust root must be outside the pack' ;; esac
 lock="${pack_dir}.signing-lock"
 mkdir -- "$lock" || die 'another signer holds the runtime-pack lock'
 trap 'rmdir -- "$lock"' EXIT
@@ -160,30 +160,20 @@ jq -S -n \
   }' >"$staging/release-handoff.json"
 validate_json_schema "$REPOSITORY_ROOT/schemas/release-handoff.schema.json" "$staging/release-handoff.json"
 
-verify_options=(--public-key "$public_key_hex")
-if [[ -n $pq_private ]]; then
-  openssl pkey -in "$pq_private" -pubout -outform DER -out "$staging/pq.der"
-  require_runtime_pack_pq_key "$staging/pq.der"
-  if [[ -n ${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-} ]]; then
-    require_runtime_pack_pq_key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
-    cmp -s -- "$staging/pq.der" "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY" ||
-      die 'ML-DSA-87 signing key differs from the pinned release key'
-  fi
-  runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
-  openssl pkeyutl -sign -rawin -inkey "$pq_private" -in "$staging/pq.msg" -out "$staging/manifest.ml-dsa-87.sig"
-  verify_options+=(--ml-dsa-87-public-key "$staging/pq.der")
-fi
+openssl pkey -in "$pq_private" -pubout -outform DER -out "$staging/pq.der"
+cmp -s -- "$staging/pq.der" "$pq_public" ||
+  die 'ML-DSA-87 signing key differs from the pinned release key'
+runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
+openssl pkeyutl -sign -rawin -inkey "$pq_private" -in "$staging/pq.msg" -out "$staging/manifest.ml-dsa-87.sig"
 
 outputs_installed=true
-if [[ -n $pq_private ]]; then
-  install -m 0444 -- "$staging/manifest.ml-dsa-87.sig" "$pack_dir/manifest.ml-dsa-87.sig"
-fi
+install -m 0444 -- "$staging/manifest.ml-dsa-87.sig" "$pack_dir/manifest.ml-dsa-87.sig"
 install -m 0444 -- "$staging/manifest.sig" "$pack_dir/manifest.sig"
 install -m 0444 -- "$staging/ed25519-public-key.hex" "$pack_dir/ed25519-public-key.hex"
 install -m 0444 -- "$staging/release-handoff.json" "$pack_dir/release-handoff.json"
 "$SCRIPT_DIR/verify-runtime-pack.sh" \
   --pack-dir "$pack_dir" \
-  "${verify_options[@]}" >/dev/null
+  --public-key "$public_key_hex" --ml-dsa-87-public-key "$pq_public" >/dev/null
 outputs_installed=false
 rm -rf -- "$staging"
 rmdir -- "$lock"
