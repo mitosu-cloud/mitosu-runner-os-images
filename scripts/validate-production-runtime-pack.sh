@@ -45,10 +45,27 @@ if [[ $github_release == true ]]; then
 fi
 [[ $(jq '[.artifacts[] | select(.name == "openshell_driver_vm" and .executable == true)] | length' "$manifest") -eq 1 ]] ||
   die 'production runtime pack must contain one executable openshell_driver_vm artifact'
-python3 "$SCRIPT_DIR/verify-openshell-driver-provenance.py" "$pack_dir" >/dev/null
-for image_name in openshell_supervisor_image openshell_sandbox_runtime_image; do
-  [[ $(jq --arg name "$image_name" '[.oci_images[] | select(.name == $name and .attestation == null)] | length' "$manifest") -eq 1 ]] ||
-    die "production runtime pack must contain one unattested $image_name entry"
+provenance=$(python3 "$SCRIPT_DIR/verify-openshell-driver-provenance.py" "$pack_dir")
+control_lock="$REPOSITORY_ROOT/locks/openshell.json"
+source_revision=$(jq -er '.source_commit' <<<"$provenance")
+jq -e --arg revision "$source_revision" '.source_revision == $revision' "$control_lock" >/dev/null ||
+  die 'embedded runtime differs from the qualified OpenShell source revision'
+jq -e --arg revision "$source_revision" '.release.source_revision == $revision' "$control_lock" >/dev/null ||
+  die 'missing reviewed control image release for the selected source revision'
+jq -e --arg revision "$source_revision" '.openshell_source_revision == $revision' "$manifest" >/dev/null ||
+  die 'signed control image revision must match the embedded runtime'
+for component in supervisor sandbox; do
+  case "$component" in
+    supervisor) image_name=openshell_supervisor_image ;;
+    sandbox) image_name=openshell_sandbox_runtime_image ;;
+  esac
+  digest=$(jq -er --arg component "$component" \
+    '.release.images[$component].index_digest | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$control_lock") ||
+    die "missing qualified $component image digest"
+  reference="ghcr.io/mitosu-cloud/openshell-$component@$digest"
+  jq -e --arg name "$image_name" --arg ref "$reference" \
+    '[.oci_images[] | select(.name == $name and .reference == $ref and .attestation == null)] | length == 1' \
+    "$manifest" >/dev/null || die "runtime pack differs from the qualified $component image"
 done
 
 runner_lock="$REPOSITORY_ROOT/locks/runner.json"

@@ -101,6 +101,7 @@ assemble-runtime-pack:
 	  --pack-id "$(PACK_ID)" \
 	  --target-os "$(TARGET_OS)" \
 	  --target-arch "$(TARGET_ARCH)" \
+	  $(if $(OPENSHELL_SOURCE_REVISION),--openshell-source-revision "$(OPENSHELL_SOURCE_REVISION)") \
 	  --oci-images "$(OCI_IMAGES)" \
 	  $(ARTIFACT_ARGS)
 

@@ -10,6 +10,7 @@ source "$SCRIPT_DIR/lib/common.sh"
 usage() {
   cat <<'EOF'
 usage: generate-runtime-pack.sh \
+  [--openshell-source-revision COMMIT] \
   --output DIRECTORY \
   --pack-id ID \
   --kernel FILE \
@@ -30,6 +31,7 @@ The output directory must not exist and must be beneath MITOSU_BUILD_ROOT.
 EOF
 }
 
+openshell_revision=
 output=
 pack_id=
 kernel=
@@ -44,6 +46,11 @@ target_arch=aarch64
 
 while (($# > 0)); do
   case "$1" in
+    --openshell-source-revision)
+      (($# >= 2)) || die '--openshell-source-revision requires a value'
+      openshell_revision=$2
+      shift 2
+      ;;
     --output)
       (($# >= 2)) || die '--output requires a value'
       output=$2
@@ -199,13 +206,16 @@ if [[ -n $openshell_supervisor || -n $openshell_sandbox ]]; then
     die 'OpenShell supervisor image must be repository@sha256:<64 hex>'
   [[ $openshell_sandbox =~ .+@sha256:[a-f0-9]{64}$ ]] ||
     die 'OpenShell sandbox runtime image must be repository@sha256:<64 hex>'
+  [[ $openshell_revision =~ ^[a-f0-9]{40}$ ]] || die 'control images require a full OpenShell source revision'
   schema_version=2
 else
+  [[ -z $openshell_revision ]] || die 'OpenShell source revision requires control images'
   schema_version=1
 fi
 
 manifest_staging="$output/.manifest.json.tmp"
 jq -S -n \
+  --arg openshell_revision "$openshell_revision" \
   --arg pack_id "$pack_id" \
   --arg target_os "$target_os" \
   --arg target_arch "$target_arch" \
@@ -236,7 +246,7 @@ jq -S -n \
         end
       )
     )
-  }' >"$manifest_staging"
+  } + (if $openshell_revision == "" then {} else {openshell_source_revision: $openshell_revision} end)' >"$manifest_staging"
 chmod 0444 -- "$manifest_staging"
 mv -- "$manifest_staging" "$output/manifest.json"
 validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$output/manifest.json"

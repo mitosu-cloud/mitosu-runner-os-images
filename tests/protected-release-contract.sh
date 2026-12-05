@@ -167,7 +167,7 @@ pack="$staging/pack"
   --pack-id fixture-linux-x86_64 \
   --target-os linux \
   --target-arch x86_64 \
-  --oci-images "$staging/oci-images.json" \
+  --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false \
   >/dev/null
@@ -175,6 +175,41 @@ pack="$staging/pack"
 qualified="$staging/qualified-source"
 mkdir -p "$qualified"
 cp -R "$REPOSITORY_ROOT/scripts" "$REPOSITORY_ROOT/schemas" "$REPOSITORY_ROOT/locks" "$qualified/"
+control_lock="$qualified/locks/openshell.json"
+write_control_lock() {
+  jq -n --arg revision "$1" --arg supervisor "$2" --arg sandbox "$3" \
+    '{source_revision:$revision,release:{source_revision:$revision,images:{supervisor:{index_digest:$supervisor},sandbox:{index_digest:$sandbox}}}}' >"$control_lock"
+}
+require_control_failure() {
+  if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >"$staging/control.log" 2>&1; then
+    fail "accepted $1"
+  fi
+  grep -F -- "$2" "$staging/control.log" >/dev/null || fail "unexpected failure for $1"
+}
+supervisor_digest="sha256:$(digest a)"
+sandbox_digest="sha256:$(digest b)"
+jq -n --arg revision "$source_commit" '{source_revision:$revision,release:null}' >"$control_lock"
+require_control_failure 'unpublished release' 'missing reviewed control image release'
+write_control_lock "$source_commit" "$supervisor_digest" "$sandbox_digest"
+jq '.release.source_revision = "2222222222222222222222222222222222222222"' "$control_lock" >"$staging/old-report.json"
+cp "$staging/old-report.json" "$control_lock"
+require_control_failure 'old release report' 'missing reviewed control image release'
+write_control_lock "$source_commit" "" ""
+require_control_failure 'unpublished control images' 'missing qualified supervisor image digest'
+write_control_lock "$(printf '%040d' 2)" "$supervisor_digest" "$sandbox_digest"
+require_control_failure 'different driver revision' 'differs from the qualified OpenShell source revision'
+write_control_lock "$source_commit" "$sandbox_digest" "$sandbox_digest"
+require_control_failure 'different supervisor image' 'differs from the qualified supervisor image'
+write_control_lock "$source_commit" "$supervisor_digest" "$supervisor_digest"
+require_control_failure 'different sandbox image' 'differs from the qualified sandbox image'
+write_control_lock "$source_commit" "$supervisor_digest" "$sandbox_digest"
+cp "$pack/manifest.json" "$staging/current-manifest.json"
+chmod u+w "$pack/manifest.json"
+jq '.openshell_source_revision = "2222222222222222222222222222222222222222"' "$staging/current-manifest.json" >"$pack/manifest.json"
+require_control_failure 'different manifest revision' 'signed control image revision must match'
+cp "$staging/current-manifest.json" "$pack/manifest.json"
+chmod 0444 "$pack/manifest.json"
+pass 'production packs require the reviewed driver revision and both exact control images'
 gate_lock="$qualified/locks/runner.json"
 jq '.verified_transport = null' "$gate_lock" >"$staging/test-lock.json"
 cp "$staging/test-lock.json" "$gate_lock"
@@ -199,7 +234,7 @@ pass 'production pack assembly validates OpenShell and attested Node/Python inpu
 compressed_pack="$staging/compressed-production"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$compressed_pack" --pack-id fixture-compressed-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --compression zstd \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false >/dev/null
@@ -212,7 +247,7 @@ pass 'production GitHub packs require compressed flat assets and preserve worklo
 missing_provenance_pack="$staging/missing-provenance"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$missing_provenance_pack" --pack-id fixture-missing-provenance-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true >/dev/null
 if "$qualified/scripts/validate-production-runtime-pack.sh" \
     --pack-dir "$missing_provenance_pack" >/dev/null 2>&1; then
@@ -224,7 +259,7 @@ jq '.embedded_runtime.source_commit = "2222222222222222222222222222222222222222"
 stale_provenance_pack="$staging/stale-provenance-pack"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$stale_provenance_pack" --pack-id fixture-stale-provenance-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$stale_provenance" bin/openshell-driver-vm-provenance.json false >/dev/null
 if "$qualified/scripts/validate-production-runtime-pack.sh" \
@@ -303,7 +338,7 @@ for pages_pack_id in pages-prior-linux-x86_64 pages-current-linux-x86_64; do
     --pack-id "$pages_pack_id" \
     --target-os linux \
     --target-arch x86_64 \
-    --oci-images "$staging/oci-images.json" \
+    --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
     --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
     >/dev/null
   "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \

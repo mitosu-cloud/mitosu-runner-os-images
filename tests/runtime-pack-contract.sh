@@ -155,6 +155,7 @@ sandbox_image="ghcr.io/nvidia/openshell/sandbox@sha256:$(printf 'b%.0s' {1..64})
   --tool-image "$tool_image" \
   --target-os linux \
   --target-arch x86_64 \
+  --openshell-source-revision 1111111111111111111111111111111111111111 \
   --openshell-supervisor-image "$supervisor_image" \
   --openshell-sandbox-runtime-image "$sandbox_image" >/dev/null
 [[ $(jq -r '.schema_version' "$openshell_pack/manifest.json") == 2 ]] ||

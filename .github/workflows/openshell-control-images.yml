@@ -50,17 +50,25 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENSHELL_IMAGE_TAG: ${{ inputs.release_tag }}
     steps:
+      - name: Read the reviewed control image revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: locks
+
       - name: Validate immutable inputs
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          test "$(jq -er .source_revision locks/openshell.json)" = "$SOURCE_SHA"
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: mitosu-cloud/openshell
+          fetch-depth: 0
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
@@ -69,9 +77,6 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          git fetch --no-tags origin \
-            +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/mitosu-main:refs/remotes/origin/mitosu-main
           if ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main \
               && ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/mitosu-main; then
             echo "source revision is not on main or mitosu-main" >&2
@@ -105,11 +110,24 @@ jobs:
       # CARGO_TARGET_DIR is persistent on these self-hosted workers. Do not
       # upload compiler caches to GitHub Actions storage.
 
+      - name: Test hybrid gateway transport and signed sandbox sessions
+        run: |
+          set -euo pipefail
+          for suite in "openshell-core supervisor_authenticates_the_gateway_before_sending_rpc_data" \
+                      "openshell-sandbox grpc_server_dispatches_authenticated_logical_streams"; do
+            read -r package test_name <<<"$suite"
+            cargo +1.95.0 test --locked -p "$package" --lib "$test_name" -- --format terse | tee "$RUNNER_TEMP/control-test.log"
+            grep -Eq 'test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/control-test.log"
+          done
+
       - name: Build exact runtime binaries
         env:
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
+          source_revision=$(git rev-parse HEAD)
+          version=$(cargo +1.95.0 metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "openshell-core").version')
+          export OPENSHELL_GIT_VERSION="${version}+g${source_revision}"
           musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
           musl_linker_env=${musl_linker_env//-/_}
           musl_cc_env="CC_${MUSL_TARGET//-/_}"
@@ -138,8 +156,8 @@ jobs:
           printf '%s\n' "$supervisor_version" "$sandbox_version"
           printf '%s: %s\n' "$supervisor" "$supervisor_description"
           printf '%s: %s\n' "$sandbox" "$sandbox_description"
-          [[ "$supervisor_version" == openshell-supervisor\ * ]]
-          [[ "$sandbox_version" == openshell-sandbox\ * ]]
+          [[ "$supervisor_version" == "openshell-supervisor "*"+g$(git rev-parse HEAD)" ]]
+          [[ "$sandbox_version" == "openshell-sandbox "*"+g$(git rev-parse HEAD)" ]]
           [[ "$supervisor_description" == *"dynamically linked"* ]]
           [[ "$sandbox_description" != *"dynamically linked"* ]]
           [[ "$sandbox_description" == *"statically linked"* \
@@ -180,6 +198,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          mkdir -p "$RUNNER_TEMP/control-digests"
           for component in supervisor sandbox; do
             case "$component" in
               supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
@@ -201,19 +220,19 @@ jobs:
             digest=$(jq -er '.["containerimage.digest"]' "$metadata")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             docker buildx imagetools inspect "$repository@$digest" >/dev/null
+            actual=$(docker run --rm --pull always --platform "linux/$ARCHITECTURE" --network none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges "$repository@$digest" --version)
+            [[ "$actual" == "openshell-$component "*"+g$SOURCE_SHA" ]]
+            printf '%s\n' "$digest" > "$RUNNER_TEMP/control-digests/$component"
           done
 
-      - name: Run architecture image smoke checks
-        env:
-          ARCHITECTURE: ${{ matrix.architecture }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          docker run --rm --platform "linux/$ARCHITECTURE" \
-            "$SUPERVISOR_REPOSITORY:$RELEASE_TAG-$ARCHITECTURE" --version \
-            | grep -q '^openshell-supervisor '
-          docker run --rm --platform "linux/$ARCHITECTURE" \
-            "$SANDBOX_REPOSITORY:$RELEASE_TAG-$ARCHITECTURE" --version \
-            | grep -q '^openshell-sandbox '
+      - name: Save tested architecture digests
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: control-digests-${{ matrix.architecture }}
+          overwrite: true
+          path: ${{ runner.temp }}/control-digests/
+          if-no-files-found: error
 
   publish-index:
     name: Publish immutable multi-architecture indexes
@@ -248,6 +267,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: control-digests-*
+          path: ${{ runner.temp }}/tested-control-images
+
       - name: Publish immutable indexes and report
         id: report
         env:
@@ -266,19 +290,20 @@ jobs:
               echo "refusing to overwrite $final_reference" >&2
               exit 1
             fi
-            amd64_reference="$repository:$RELEASE_TAG-amd64"
-            arm64_reference="$repository:$RELEASE_TAG-arm64"
-            amd64_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$amd64_reference" | jq -er '.digest')
-            arm64_digest=$(docker buildx imagetools inspect \
-              --format '{{json .Manifest}}' "$arm64_reference" | jq -er '.digest')
+            amd64_digest=$(cat "$RUNNER_TEMP/tested-control-images/control-digests-amd64/$component")
+            arm64_digest=$(cat "$RUNNER_TEMP/tested-control-images/control-digests-arm64/$component")
+            [[ "$amd64_digest" =~ ^sha256:[0-9a-f]{64}$ && "$arm64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
             docker buildx imagetools create \
               --tag "$final_reference" \
-              "$amd64_reference" "$arm64_reference"
+              "$repository@$amd64_digest" "$repository@$arm64_digest"
             index_digest=$(docker buildx imagetools inspect \
               --format '{{json .Manifest}}' "$final_reference" | jq -er '.digest')
             [[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            docker buildx imagetools inspect "$repository@$index_digest" >/dev/null
+            docker buildx imagetools inspect --raw "$repository@$index_digest" | jq -e \
+              --arg amd64 "$amd64_digest" --arg arm64 "$arm64_digest" '
+                [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+                [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]
+              ' >/dev/null
             images=$(jq -c \
               --arg component "$component" \
               --arg repository "$repository" \

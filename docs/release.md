@@ -62,6 +62,10 @@ compressed size and compressed SHA-256. Build with `--compression zstd` in
 payloads only; verification checks both representations. Each release asset
 must be below GitHub's 2 GiB per-file limit.
 
+The protected control-image workflow builds only the OpenShell revision in `locks/openshell.json`. Keep this revision aligned with the daemon's fork pin. The workflow tests the gateway and sandbox authentication paths on both Linux architectures, reads the source version from each pushed image by digest, and builds the final indexes from those tested digests.
+
+After verifying the release report and its image attestations, place the report JSON under `release` in the lock. Pack signing matches the driver provenance and the report's source revision to `source_revision`, then compares both OCI references to the corresponding reported index digests. Supply this revision with `--openshell-source-revision` when assembling the pack. The daemon checks the signed revision before accepting the pack or reopening it from its cache. Set `release` to `null` when selecting a new source revision. Signing resumes once the matching report is reviewed.
+
 Production OpenShell packs must also contain
 `openshell_driver_vm_provenance`. Protected validation requires provenance
 schema 2, a clean source commit shared by the driver and its source-sensitive
