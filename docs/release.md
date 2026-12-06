@@ -185,9 +185,14 @@ mutable or local OCI references, missing `openshell_driver_vm`, missing
 OpenShell control images, and missing attested `ubuntu-26.04-node` or
 `ubuntu-26.04-python` images for the selected guest architecture.
 
-The protected job downloads the SHA-pinned candidate from its reviewed source,
-extracts and validates it without executing bundled artifacts, verifies OCI
-provenance, then injects the private key only into the subsequent signing step.
+The protected job checks SHA-256 and SHA-512 of the staged candidate archive.
+It verifies an independent ML-DSA-87 approval over those digests, the exact
+manifest bytes through SHA-512, the release tag, the source commit and the
+candidate staging run ID. This binds the approved OCI references and their
+workload attestations. The job validates the extracted pack and verifies OCI
+provenance before the signing step receives its private keys. The publisher
+verifies the same approval against the manifest in the signed bundle before
+attesting or uploading it.
 It signs and stages the exact signed manifest, signature, public handoff and
 compressed payloads. The final job rechecks the source-controlled trust pin,
 attests each release file, uploads a draft, independently downloads and compares
@@ -199,6 +204,33 @@ draft is retained for inspection and is not silently overwritten. A public
 verification failure leaves the immutable release and failed workflow as
 evidence; it does not claim successful installation qualification.
 
+### Approve the exact runtime-pack candidate
+
+Provision the approval authority's public DER as unwrapped base64 in the
+repository variable `MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64`.
+The authority keeps its private key outside the workflow. The approval public
+key and the runtime-pack ML-DSA-87 public key must differ. The workflow verifies
+both pins using the existing ML-DSA-capable OpenSSL installation.
+
+Dispatch the workflow from the reviewed source revision. The workflow requires
+the requested source SHA to match its own revision before it checks out code.
+On the approval host, verify the reviewed source revision, staging run and
+image evidence. Extract the exact candidate archive locally with
+`scripts/extract-runtime-pack-candidate.py` and validate the extracted pack
+against that source with `scripts/validate-production-runtime-pack.sh`.
+Compute SHA-256 and SHA-512 from the same archive. Then sign:
+
+```sh
+scripts/runtime-pack-approval.sh sign "$SOURCE_SHA" "$RELEASE_TAG" \
+  "$CANDIDATE_RUN_ID" "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" \
+  "$EXTRACTED/pack/manifest.json" "$APPROVAL_PUBLIC_DER" "$APPROVAL_PRIVATE_PEM"
+```
+
+Pass the printed base64 as `approval_b64` in the release dispatch, together with
+the candidate's run ID and both digests. Keep the original approval for a retry
+with the same inputs. A different candidate, staging run, source or tag needs
+a new approval.
+
 ## Publication gates
 
 The signed release job must stop unless all of the following are available:
@@ -209,8 +241,8 @@ The signed release job must stop unless all of the following are available:
 3. signed marker attestations for the selected Node and Python workload images;
 4. a checksum-pinned and executable `openshell_driver_vm` input for each host
    target;
-5. the protected Ed25519 environment secret, matching source-controlled public
-   key, required reviewers, and approved rotation plan; and
+5. the protected Ed25519 and ML-DSA-87 signing keys, their configured public pins,
+   and a verified approval from the independent ML-DSA-87 release authority; and
 6. compressed GitHub Release asset delivery verified anonymously, or an
    installer-owned absolute directory for explicitly local installation.
 

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact 40-character source revision containing the release contract
+        description: Exact 40-character revision of the dispatched release workflow
         required: true
         type: string
       release_tag:
@@ -17,6 +17,14 @@ on:
         type: string
       candidate_sha256:
         description: SHA-256 of the unsigned candidate archive
+        required: true
+        type: string
+      candidate_sha512:
+        description: SHA-512 of the exact approved candidate archive
+        required: true
+        type: string
+      approval_b64:
+        description: Detached base64 ML-DSA-87 approval from the independent release authority
         required: true
         type: string
       source_base_url:
@@ -52,14 +60,19 @@ jobs:
         id: inputs
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]]
           [[ "$CANDIDATE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$CANDIDATE_SHA512" =~ ^[a-f0-9]{128}$ ]]
+          test "$GITHUB_REPOSITORY" = mitosu-cloud/mitosu-runner-os-images
           [[ "$CANDIDATE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
           [[ "$SOURCE_BASE_URL" == https://* ]]
           [[ "$SOURCE_BASE_URL" != *\?* && "$SOURCE_BASE_URL" != *\#* ]]
@@ -159,6 +172,7 @@ jobs:
         id: candidate
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           install -d -m 0700 "$MITOSU_BUILD_ROOT/release-input"
@@ -172,6 +186,7 @@ jobs:
           candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
           mv -- "${candidate_files[0]}" "$candidate"
           printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
           ./scripts/extract-runtime-pack-candidate.py \
             "$candidate" "$MITOSU_BUILD_ROOT/release-input/extracted"
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
@@ -179,6 +194,21 @@ jobs:
           pack_id=$(jq -er '.pack_id' "$pack/manifest.json")
           test "$RELEASE_TAG" = "runtime-pack-$pack_id"
           printf 'pack_id=%s\n' "$pack_id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify independent approval before signing
+        env:
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+        run: |
+          pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
+          ./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$pack/manifest.json"
 
       - name: Verify OCI image provenance
         run: |
@@ -201,6 +231,7 @@ jobs:
         id: release
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           PACK_ID: ${{ needs.validate-candidate.outputs.pack_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM }}
@@ -213,6 +244,7 @@ jobs:
           [[ -n "$SIGNING_KEY_PEM" ]]
           candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
           printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
           ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --github-release >/dev/null
           test "$(jq -er '.pack_id' "$pack/manifest.json")" = "$PACK_ID"
@@ -278,6 +310,7 @@ jobs:
       id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
+      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish
       RELEASE_DIR: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
     steps:
       - name: Download signed release bundle
@@ -294,8 +327,16 @@ jobs:
 
       - name: Reverify signed release bytes
         env:
-          PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
         run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             ca-certificates curl jq python3-jsonschema zstd
@@ -304,9 +345,10 @@ jobs:
           cp -- "$RELEASE_DIR/"* "$RUNNER_TEMP/signed-pack/"
           rm -- "$RUNNER_TEMP/signed-pack/SHA256SUMS"
           verification=(--pack-dir "$RUNNER_TEMP/signed-pack" --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)")
-          [[ -n $PQ_PIN_B64 ]] || { echo 'Missing required ML-DSA-87 pin.' >&2; exit 1; }
+          ./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$RUNNER_TEMP/signed-pack/manifest.json"
           pin="$RUNNER_TEMP/runtime-pack-pq-public.der"
-          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$pin"
+          printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
           verification+=(--ml-dsa-87-public-key "$pin")
           ./scripts/verify-runtime-pack.sh "${verification[@]}"
 

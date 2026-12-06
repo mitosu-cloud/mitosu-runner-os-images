@@ -407,6 +407,19 @@ grep -Fq 'timeout-minutes: 180' "$workflow" ||
   fail 'runtime-pack publisher cannot accommodate measured release-upload throughput'
 grep -Fq 'Remove incomplete draft after publication failure' "$workflow" ||
   fail 'runtime-pack publication does not clean failed draft releases'
+# Keep the workflow's immutable revision expression literal.
+# shellcheck disable=SC2016
+grep -Fq 'WORKFLOW_SHA: ${{ github.workflow_sha }}' "$workflow" ||
+  fail 'approval verification may run source from a different revision than the workflow'
+# shellcheck disable=SC2016
+grep -Fq 'test "$SOURCE_SHA" = "$WORKFLOW_SHA"' "$workflow" ||
+  fail 'protected runtime-pack release does not bind source to the dispatched workflow'
+grep -Fq 'approval_b64:' "$workflow" ||
+  fail 'protected runtime-pack release accepts an unsigned approval request'
+[[ $(grep -Fc 'scripts/runtime-pack-approval.sh verify' "$workflow") -eq 2 ]] ||
+  fail 'runtime-pack signing and publication do not both verify approval'
+[[ $(grep -Fc 'sha512sum --check --strict' "$workflow") -eq 2 ]] ||
+  fail 'runtime-pack signing does not check the approved archive SHA-512'
 grep -Fq 'candidate_run_id:' "$workflow" ||
   fail 'runtime-pack release does not require an immutable staging run ID'
 grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
