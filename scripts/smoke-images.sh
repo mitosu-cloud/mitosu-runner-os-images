@@ -271,6 +271,6 @@ run_podman run --rm --network none --read-only \
   --tmpfs /tmp:rw,mode=1777 \
   --volume "$REPOSITORY_ROOT/tests/common/smoke.sh:/opt/mitosu-common-smoke:ro" \
   "$image_reference" -c \
-  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /opt/mitosu-common-smoke'
+  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /bin/bash /opt/mitosu-common-smoke'
 
 status=passed
