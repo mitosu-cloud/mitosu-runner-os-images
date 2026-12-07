@@ -379,6 +379,17 @@ awk '
 stage_workflow="$REPOSITORY_ROOT/.github/workflows/stage-runtime-pack-candidate.yml"
 publish_workflow="$REPOSITORY_ROOT/.github/workflows/self-hosted-publish.yml"
 control_workflow="$REPOSITORY_ROOT/.github/workflows/openshell-control-images.yml"
+awk '
+  /name: Smoke-test exact architecture digests/ { smoke = NR }
+  /name: Upload smoke-tested digests/ { upload = NR }
+  /[.]source_revision == [$]source_revision/ { verify_source = NR }
+  /imagetools create --dry-run/ { preview = NR }
+  /imagetools create --tag/ { publish = NR }
+  /imagetools inspect --raw/ { readback = NR }
+  END { exit !(smoke && smoke < upload && upload < verify_source &&
+               verify_source < preview && preview < publish && publish < readback) }
+' "$control_workflow" || fail 'control image publication must validate and read back the tested indexes'
+pass 'control image indexes are qualified by digest before publication'
 gh_installer="$REPOSITORY_ROOT/scripts/install-pinned-gh.sh"
 release_uploader="$REPOSITORY_ROOT/scripts/upload-runtime-pack-release.sh"
 release_public_key="$REPOSITORY_ROOT/release/runtime-pack-ed25519-public-key.hex"

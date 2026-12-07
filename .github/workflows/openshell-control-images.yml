@@ -198,7 +198,6 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          mkdir -p "$RUNNER_TEMP/control-digests"
           for component in supervisor sandbox; do
             case "$component" in
               supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
@@ -220,26 +219,52 @@ jobs:
             digest=$(jq -er '.["containerimage.digest"]' "$metadata")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             docker buildx imagetools inspect "$repository@$digest" >/dev/null
-            actual=$(docker run --rm --pull always --platform "linux/$ARCHITECTURE" --network none --read-only --cap-drop ALL \
-              --security-opt no-new-privileges "$repository@$digest" --version)
-            [[ "$actual" == "openshell-$component "*"+g$SOURCE_SHA" ]]
+          done
+
+      - name: Smoke-test exact architecture digests
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          images='{}'
+          for component in supervisor sandbox; do
+            case "$component" in
+              supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
+              sandbox) repository="$SANDBOX_REPOSITORY" ;;
+            esac
+            digest=$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/$component-metadata.json")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            reference="$repository@$digest"
+            version=$(docker run --rm --pull=always --network=none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges --platform "linux/$ARCHITECTURE" "$reference" --version)
+            [[ "$version" == "openshell-$component "*"+g$SOURCE_SHA" ]]
             (
               set -euo pipefail
-              container=$(docker create --platform "linux/$ARCHITECTURE" "$repository@$digest")
+              container=$(docker create --platform "linux/$ARCHITECTURE" "$reference")
               trap 'docker rm "$container" >/dev/null' EXIT
               tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE/openshell-$component"
               docker cp "$container:/openshell-$component" - | tar -xO | cmp - "$tested"
             )
-            printf '%s\n' "$digest" > "$RUNNER_TEMP/control-digests/$component"
+            identity=$(docker image inspect "$reference" \
+              --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
+            [[ "$identity" == "linux/$ARCHITECTURE $SOURCE_SHA" ]]
+            images=$(jq -c --arg component "$component" --arg digest "$digest" \
+              '. + {($component): $digest}' <<<"$images")
           done
+          jq -S -n --arg source_revision "$SOURCE_SHA" --arg release_tag "$RELEASE_TAG" \
+            --arg architecture "$ARCHITECTURE" --argjson images "$images" \
+            '{schema_version: 1, $source_revision, $release_tag, $architecture, $images}' \
+            > "$RUNNER_TEMP/$ARCHITECTURE.json"
 
-      - name: Save tested architecture digests
+      - name: Upload smoke-tested digests
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: control-digests-${{ matrix.architecture }}
+          name: openshell-runtime-tested-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/${{ matrix.architecture }}.json
           overwrite: true
-          path: ${{ runner.temp }}/control-digests/
           if-no-files-found: error
+          retention-days: 30
 
   publish-index:
     name: Publish immutable multi-architecture indexes
@@ -274,43 +299,80 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Download smoke-tested digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: control-digests-*
-          path: ${{ runner.temp }}/tested-control-images
+          pattern: openshell-runtime-tested-*
+          path: ${{ runner.temp }}/tested
 
       - name: Publish immutable indexes and report
         id: report
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
+          verify_index() {
+            jq -e --arg amd64 "$1" --arg arm64 "$2" '
+              .schemaVersion == 2
+              and ([.manifests[] | {os: .platform.os, architecture: .platform.architecture, digest}]
+                | sort_by(.architecture)) == [
+                  {os: "linux", architecture: "amd64", digest: $amd64},
+                  {os: "linux", architecture: "arm64", digest: $arm64}
+                ]
+            ' >/dev/null
+          }
+
+          for architecture in amd64 arm64; do
+            jq -e --arg source_revision "$SOURCE_SHA" --arg release_tag "$RELEASE_TAG" \
+              --arg architecture "$architecture" '
+                .schema_version == 1
+                and .source_revision == $source_revision
+                and .release_tag == $release_tag
+                and .architecture == $architecture
+                and (.images | keys == ["sandbox", "supervisor"])
+                and all(.images[]; type == "string" and test("^sha256:[a-f0-9]{64}$"))
+              ' "$RUNNER_TEMP/tested/openshell-runtime-tested-$architecture/$architecture.json" >/dev/null
+          done
+          declare -A repositories=(
+            [supervisor]="$SUPERVISOR_REPOSITORY"
+            [sandbox]="$SANDBOX_REPOSITORY"
+          )
+          declare -A amd64_digests arm64_digests index_digests
+          for component in supervisor sandbox; do
+            repository=${repositories[$component]}
+            if docker buildx imagetools inspect "$repository:$RELEASE_TAG" >/dev/null 2>&1; then
+              echo "refusing to overwrite $repository:$RELEASE_TAG" >&2
+              exit 1
+            fi
+            amd64_digest=$(jq -er --arg component "$component" '.images[$component]' \
+              "$RUNNER_TEMP/tested/openshell-runtime-tested-amd64/amd64.json")
+            arm64_digest=$(jq -er --arg component "$component" '.images[$component]' \
+              "$RUNNER_TEMP/tested/openshell-runtime-tested-arm64/arm64.json")
+            index=$(docker buildx imagetools create --dry-run "$repository@$amd64_digest" "$repository@$arm64_digest")
+            verify_index "$amd64_digest" "$arm64_digest" <<<"$index"
+            # Hash the image index without the newline added by Buildx's display.
+            checksum=$(printf '%s' "$index" | sha256sum)
+            index_digests[$component]="sha256:${checksum%% *}"
+            amd64_digests[$component]=$amd64_digest
+            arm64_digests[$component]=$arm64_digest
+          done
+
           report="$RUNNER_TEMP/openshell-runtime-images.json"
           images='{}'
           for component in supervisor sandbox; do
-            case "$component" in
-              supervisor) repository="$SUPERVISOR_REPOSITORY" ;;
-              sandbox) repository="$SANDBOX_REPOSITORY" ;;
-            esac
+            repository=${repositories[$component]}
+            amd64_digest=${amd64_digests[$component]}
+            arm64_digest=${arm64_digests[$component]}
             final_reference="$repository:$RELEASE_TAG"
-            if docker buildx imagetools inspect "$final_reference" >/dev/null 2>&1; then
-              echo "refusing to overwrite $final_reference" >&2
-              exit 1
-            fi
-            amd64_digest=$(cat "$RUNNER_TEMP/tested-control-images/control-digests-amd64/$component")
-            arm64_digest=$(cat "$RUNNER_TEMP/tested-control-images/control-digests-arm64/$component")
-            [[ "$amd64_digest" =~ ^sha256:[0-9a-f]{64}$ && "$arm64_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-            docker buildx imagetools create \
-              --tag "$final_reference" \
+            index_digest=${index_digests[$component]}
+            docker buildx imagetools create --tag "$final_reference" \
               "$repository@$amd64_digest" "$repository@$arm64_digest"
-            index_digest=$(docker buildx imagetools inspect \
+            published_digest=$(docker buildx imagetools inspect \
               --format '{{json .Manifest}}' "$final_reference" | jq -er '.digest')
-            [[ "$index_digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-            docker buildx imagetools inspect --raw "$repository@$index_digest" | jq -e \
-              --arg amd64 "$amd64_digest" --arg arm64 "$arm64_digest" '
-                [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
-                [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]
-              ' >/dev/null
+            [[ "$published_digest" == "$index_digest" ]]
+            docker buildx imagetools inspect --raw "$repository@$index_digest" \
+              | verify_index "$amd64_digest" "$arm64_digest"
             images=$(jq -c \
               --arg component "$component" \
               --arg repository "$repository" \
