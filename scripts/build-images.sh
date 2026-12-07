@@ -234,14 +234,44 @@ esac
 
 case $family in
   ubuntu)
-    snapshot_url=$(jq -r '.package_repositories[0].metadata.amd64.url' "$absolute_lock")
-    ubuntu_snapshot=${snapshot_url#*snapshot.ubuntu.com/ubuntu/}
+    snapshot_url=$(jq -er --arg arch "$architecture" '.package_repositories[0].metadata[$arch].url' "$absolute_lock")
+    ubuntu_snapshot=${snapshot_url#https://snapshot.ubuntu.com/ubuntu/}
     ubuntu_snapshot=${ubuntu_snapshot%%/*}
     [[ $ubuntu_snapshot =~ ^[0-9]{8}T[0-9]{6}Z$ ]] ||
       die "could not resolve Ubuntu snapshot ID from lock: $snapshot_url"
+
+    ubuntu_suites=()
+    ubuntu_checksums=()
+    while IFS=$'\t' read -r suite url checksum; do
+      [[ $suite =~ ^[a-z0-9-]+$ && $checksum =~ ^[0-9a-f]{64}$ ]] ||
+        die 'invalid Ubuntu repository ID or digest'
+      [[ $url == "https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot/dists/$suite/InRelease" ]] ||
+        die "Ubuntu repository URL does not match the locked snapshot and suite: $suite"
+      ubuntu_suites+=("$suite")
+      ubuntu_checksums+=("$checksum  snapshot.ubuntu.com_ubuntu_${ubuntu_snapshot}_dists_${suite}_InRelease")
+    done < <(jq -r --arg arch "$architecture" '
+      .package_repositories[] | [.id, .metadata[$arch].url, .metadata[$arch].sha256] | @tsv
+    ' "$absolute_lock")
+    (( ${#ubuntu_suites[@]} > 0 )) || die 'no Ubuntu suites in OS lock'
+
+    ubuntu_ca_bundle=${MITOSU_BUILD_CA_BUNDLE:-${SSL_CERT_FILE:-}}
+    if [[ -z $ubuntu_ca_bundle ]]; then
+      for cert_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        if [[ -s $cert_bundle ]]; then
+          ubuntu_ca_bundle=$cert_bundle
+          break
+        fi
+      done
+    fi
+    [[ -f $ubuntu_ca_bundle && -r $ubuntu_ca_bundle && -s $ubuntu_ca_bundle ]] ||
+      die 'Ubuntu builds need a readable host CA bundle in MITOSU_BUILD_CA_BUNDLE'
+
     build_arguments+=(
+      --secret "id=ubuntu_ca,src=$ubuntu_ca_bundle"
       --build-arg "COMMON_PACKAGES=$common_packages"
       --build-arg "UBUNTU_SNAPSHOT=$ubuntu_snapshot"
+      --build-arg "UBUNTU_SUITES=$(IFS=' '; printf '%s' "${ubuntu_suites[*]}")"
+      --build-arg "UBUNTU_INRELEASE_SHA256=$(printf '%s\n' "${ubuntu_checksums[@]}")"
     )
     ;;
   almalinux)

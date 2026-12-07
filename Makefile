@@ -36,7 +36,7 @@ test:
 
 lint:
 	@command -v shellcheck >/dev/null || { echo 'error: shellcheck is required' >&2; exit 1; }
-	@shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh tests/common/*.sh images/common/*.sh
+	@shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh tests/common/*.sh images/common/*.sh images/ubuntu/*.sh
 
 verify-inputs:
 	@for distribution in $$(jq -r '.distributions[].id' locks/image-matrix.json); do \

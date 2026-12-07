@@ -54,6 +54,19 @@ pass 'marker and release-manifest fixtures validate'
 "$TEST_DIR/build-root-contract.sh"
 
 ubuntu_containerfile="$REPOSITORY_ROOT/images/ubuntu/Containerfile"
+ubuntu_installer="$REPOSITORY_ROOT/images/ubuntu/install-locked-packages.sh"
+[[ $(grep -Fc 'RUN --mount=type=secret,id=ubuntu_ca' "$ubuntu_containerfile") -eq 3 ]] ||
+  fail 'an Ubuntu install stage lacks the build CA bundle'
+[[ $(grep -Fc '/usr/local/libexec/mitosu-install-locked-packages $' "$ubuntu_containerfile") -eq 3 ]] ||
+  fail 'an Ubuntu install stage bypasses the locked APT installer'
+if grep -Fq 'Verify-Peer=false' "$ubuntu_containerfile" "$ubuntu_installer"; then
+  fail 'Ubuntu provisioning disables HTTPS peer verification'
+fi
+grep -Fq 'sha256sum --check --strict' "$ubuntu_installer" ||
+  fail 'the Ubuntu installer does not verify the APT metadata it fetched'
+pass 'all Ubuntu builds use HTTPS and verify locked metadata before installing packages'
+"$TEST_DIR/ubuntu-apt-contract.sh"
+
 for stage in node python; do
   stage_body=$(awk -v stage="$stage" '
     $0 == "FROM common AS " stage {inside = 1; next}
