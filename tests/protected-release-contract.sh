@@ -416,6 +416,11 @@ grep -Fq 'scripts/upload-runtime-pack-release.sh' "$workflow" ||
   fail 'runtime-pack publication does not use the reviewed sequential uploader'
 grep -Fq 'timeout-minutes: 180' "$workflow" ||
   fail 'runtime-pack publisher cannot accommodate measured release-upload throughput'
+grep -Fq 'Release checksums differ from the verified pack.' "$workflow" ||
+  fail 'runtime-pack publication does not regenerate checksums from the verified pack'
+if grep -Fq 'sha256sum --check --strict SHA256SUMS' "$workflow"; then
+  fail 'runtime-pack publication trusts file names from downloaded checksums'
+fi
 grep -Fq 'Remove incomplete draft after publication failure' "$workflow" ||
   fail 'runtime-pack publication does not clean failed draft releases'
 # Keep the workflow's immutable revision expression literal.

@@ -13,17 +13,24 @@ usage: verify-runtime-pack-candidate.sh --pack-dir DIRECTORY [--signed]
 
 Validates the manifest, artifact bytes, modes, uniqueness constraints, and
 exact file inventory. By default signing outputs are forbidden. --signed
-allows manifest.sig, ed25519-public-key.hex, and release-handoff.json.
+allows both detached signatures, ed25519-public-key.hex, and release-handoff.json.
+The signed verifier can supply its authenticated copy via --manifest-snapshot.
 EOF
 }
 
 pack_dir=
+manifest=
 signed=false
 while (($# > 0)); do
   case "$1" in
     --pack-dir)
       (($# >= 2)) || die '--pack-dir requires a value'
       pack_dir=$2
+      shift 2
+      ;;
+    --manifest-snapshot)
+      (($# >= 2)) || die '--manifest-snapshot requires a value'
+      manifest=$2
       shift 2
       ;;
     --signed)
@@ -50,7 +57,10 @@ pack_dir=$(realpath -e -- "$pack_dir")
 [[ -d $pack_dir && ! -L $pack_dir ]] || die '--pack-dir must be a non-symlink directory'
 [[ -f $pack_dir/manifest.json && ! -L $pack_dir/manifest.json ]] ||
   die 'manifest.json is missing or unsafe'
-validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$pack_dir/manifest.json"
+[[ -z $manifest || $signed == true ]] || die '--manifest-snapshot requires --signed'
+manifest=${manifest:-"$pack_dir/manifest.json"}
+[[ -f $manifest && ! -L $manifest ]] || die 'manifest snapshot is missing or unsafe'
+validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$manifest"
 
 if [[ $signed == true ]]; then
   for control_file in manifest.sig manifest.ml-dsa-87.sig; do
@@ -75,11 +85,11 @@ jq -e '
         | select((.name == "openshell_supervisor_image"
                   or .name == "openshell_sandbox_runtime_image")
                  and .attestation != null)] | length == 0)
-' "$pack_dir/manifest.json" >/dev/null ||
+' "$manifest" >/dev/null ||
   die 'runtime-pack manifest contains duplicate names, paths, attestations, or an attested OpenShell control image'
 
 args=("$pack_dir")
 if [[ $signed == true ]]; then
-  args+=(--signed)
+  args+=(--signed --manifest-snapshot "$manifest")
 fi
 python3 "$SCRIPT_DIR/verify-runtime-pack-files.py" "${args[@]}"

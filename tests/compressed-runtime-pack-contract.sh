@@ -74,6 +74,41 @@ export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX
 "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack" >/dev/null
 printf 'ok - compressed candidate survives archive extraction and signed GitHub handoff\n'
 
+mkdir "$staging/trace"
+RUNTIME_PACK_ZSTD=$(command -v zstd)
+export RUNTIME_PACK_ZSTD
+export RUNTIME_PACK_TRACE="$staging/zstd-runs"
+cat >"$staging/trace/zstd" <<'ZSTD'
+#!/bin/sh
+printf '%s\n' checked >>"$RUNTIME_PACK_TRACE"
+exec "$RUNTIME_PACK_ZSTD" "$@"
+ZSTD
+chmod 0700 "$staging/trace/zstd"
+for role in ed25519 ml-dsa-87; do
+  copy="$staging/invalid-$role"
+  cp -a -- "$pack" "$copy"
+  if [[ $role == ed25519 ]]; then
+    signature="$copy/manifest.sig"
+    diagnostic='manifest Ed25519 signature is invalid'
+    chmod u+w "$signature"
+    printf '%0128d\n' 0 >"$signature"
+  else
+    signature="$copy/manifest.ml-dsa-87.sig"
+    diagnostic='manifest ML-DSA-87 signature is invalid'
+    chmod u+w "$signature"
+    dd if=/dev/zero of="$signature" bs=4627 count=1 2>/dev/null
+  fi
+  if PATH="$staging/trace:$PATH" "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$copy" \
+      >"$staging/invalid-$role.log" 2>&1; then
+    die 'signed verifier accepted an unapproved signature'
+  fi
+  grep -Fq "$diagnostic" "$staging/invalid-$role.log" || die 'signed verifier failed before checking the signature'
+  [[ ! -e $RUNTIME_PACK_TRACE ]] || die 'signed verifier ran zstd before verifying both signatures'
+done
+PATH="$staging/trace:$PATH" "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack" >/dev/null
+[[ -s $RUNTIME_PACK_TRACE ]] || die 'signed verifier skipped payload checks'
+printf 'ok - signed verification gates decompression on both manifest signatures\n'
+
 python3 - "$REPOSITORY_ROOT" <<'PY'
 import importlib.util
 from pathlib import Path

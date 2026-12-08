@@ -46,8 +46,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
     parser.add_argument("--signed", action="store_true")
+    parser.add_argument("--manifest-snapshot", type=Path)
     args = parser.parse_args()
-    manifest = json.loads((args.pack / "manifest.json").read_text())
+    if args.manifest_snapshot and not args.signed:
+        parser.error("--manifest-snapshot requires --signed")
+    manifest_path = args.manifest_snapshot or (args.pack / "manifest.json")
+    manifest = json.loads(manifest_path.read_text())
     artifacts = manifest["artifacts"]
     paths_valid([item["path"] for item in artifacts])
     paths_valid([item.get("transport", item)["path"] for item in artifacts])

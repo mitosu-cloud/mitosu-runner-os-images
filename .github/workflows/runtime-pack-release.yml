@@ -280,6 +280,7 @@ jobs:
           cp -- "$pack/"* "$release_dir/"
           (
             cd "$release_dir"
+            export LC_ALL=C
             sha256sum -- * > SHA256SUMS
           )
           while IFS= read -r -d '' asset; do
@@ -340,7 +341,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             ca-certificates curl jq python3-jsonschema zstd
-          (cd "$RELEASE_DIR" && sha256sum --check --strict SHA256SUMS)
           install -d -m 0700 "$RUNNER_TEMP/signed-pack"
           cp -- "$RELEASE_DIR/"* "$RUNNER_TEMP/signed-pack/"
           rm -- "$RUNNER_TEMP/signed-pack/SHA256SUMS"
@@ -351,6 +351,14 @@ jobs:
           printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
           verification+=(--ml-dsa-87-public-key "$pin")
           ./scripts/verify-runtime-pack.sh "${verification[@]}"
+          (
+            cd "$RUNNER_TEMP/signed-pack"
+            export LC_ALL=C
+            sha256sum -- *
+          ) | cmp -s -- - "$RELEASE_DIR/SHA256SUMS" || {
+            echo 'Release checksums differ from the verified pack.' >&2
+            exit 1
+          }
 
       - name: Install pinned GitHub CLI
         id: gh_cli

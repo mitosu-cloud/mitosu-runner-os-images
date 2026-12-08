@@ -194,9 +194,12 @@ provenance before the signing step receives its private keys. The publisher
 verifies the same approval against the manifest in the signed bundle before
 attesting or uploading it.
 It signs and stages the exact signed manifest, signature, public handoff and
-compressed payloads. The final job rechecks the source-controlled trust pin,
-attests each release file, uploads a draft, independently downloads and compares
-all draft assets, then publishes and checks `isImmutable`. It verifies every
+compressed payloads. The final job authenticates the manifest with both approved
+public keys before validating the file inventory or decompressing artifacts.
+It regenerates the checksum list from the verified files and requires an
+exact match to `SHA256SUMS` before attesting or uploading the draft. It
+independently downloads and compares all draft assets, then publishes and
+checks `isImmutable`. It verifies every
 public asset again without GitHub credentials using bounded HTTPS-only GitHub
 asset redirects. Only a successful result removes the transient signed-output
 Actions artifact. Existing tags are refused; an interrupted
