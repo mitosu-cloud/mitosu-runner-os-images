@@ -60,6 +60,10 @@ Ubuntu builds use the locked snapshot suites for each architecture. APT
 verifies HTTPS using the build host's CA bundle, and the build checks the
 SHA-256 of every fetched InRelease file before installing any packages.
 Snapshot requests retry transient failures and still require the exact locked metadata.
+APT derives the package download plan from those verified indexes. The build
+fetches up to four packages at a time and checks each SHA-256 before installation.
+On a failed package request it can fetch the same bytes from Canonical's
+architecture-specific package mirror, using the original SHA-256 from the snapshot.
 The CA bundle is mounted only during each install step. Set
 `MITOSU_BUILD_CA_BUNDLE` if your builder uses a different PEM bundle than the
 system default.
