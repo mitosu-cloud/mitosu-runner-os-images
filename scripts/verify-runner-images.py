@@ -130,11 +130,12 @@ def oci_blob(archive, descriptor, limit):
     return payload
 
 
-def verify_archive(path, lock):
+def verify_archive(path, lock, *, extract=None):
     reference = lock["repository"] + "@" + lock["index_digest"]
     require_locked_runner(lock, reference, PROFILE)
     require(path.is_file() and path.stat().st_size <= 2 * RUNNER_FILE_LIMIT, "invalid runner archive size")
     hashes = {}
+    executable = None
     with tarfile.open(path, "r:") as archive:
         names = archive.getnames()
         require(len(names) == len(set(names)), "duplicate runner archive member")
@@ -167,9 +168,17 @@ def verify_archive(path, lock):
                 require(filesystem.getnames().count(runner) == 1, "missing or duplicate runner executable")
                 entry = archive_member(filesystem, runner, RUNNER_FILE_LIMIT)
                 require(entry.mode & 0o111, "archived runner is not executable")
+                selected = extract is not None and extract[0] == arch
                 with filesystem.extractfile(entry) as stream:
-                    hashes[arch], _ = hash_stream(stream, entry.size)
+                    hashes[arch], payload = hash_stream(stream, entry.size, keep_bytes=selected)
+                if selected:
+                    executable = payload
             require(hashes[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+    if extract is not None:
+        require(executable is not None, "missing selected runner platform")
+        with extract[1].open("xb") as destination:
+            destination.write(executable)
+            os.fchmod(destination.fileno(), 0o755)
     return {"status": "verified-archive", "reference": reference, "binary_sha256": hashes}
 
 
@@ -389,6 +398,10 @@ if __name__ == "__main__":
     sub.add_parser("verify-archive", help="check both runner binaries against the lock before publishing").add_argument(
         "path", type=Path,
     )
+    extract = sub.add_parser("extract-archive-runner", help="stage a verified runner for a local workload build")
+    extract.add_argument("path", type=Path)
+    extract.add_argument("architecture", choices=("amd64", "arm64"))
+    extract.add_argument("destination", type=Path)
     sub.add_parser("verify-pack").add_argument("directory", type=Path)
     sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
     local = sub.add_parser("verify-local-amd64", help="inspect an already installed image without starting it")
@@ -402,6 +415,8 @@ if __name__ == "__main__":
             print(json.dumps(qualify(args.reference), indent=2))
         elif args.operation == "verify-archive":
             print(json.dumps(verify_archive(args.path, load_runner_lock()), indent=2))
+        elif args.operation == "extract-archive-runner":
+            verify_archive(args.path, load_runner_lock(), extract=(args.architecture, args.destination))
         elif args.operation == "verify-pack":
             verify_pack(args.directory)
         elif args.operation == "verify-local-amd64":

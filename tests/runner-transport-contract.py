@@ -58,12 +58,21 @@ class RunnerArchive(unittest.TestCase):
 
             write_archive()
             self.assertEqual(images.verify_archive(path, lock)["binary_sha256"], hashes)
+            for arch in ("amd64", "arm64"):
+                destination = Path(directory) / arch
+                images.verify_archive(path, lock, extract=(arch, destination))
+                self.assertEqual(destination.read_bytes(), f"runner-{arch}".encode())
+                self.assertEqual(destination.stat().st_mode & 0o777, 0o755)
+                with self.assertRaises(FileExistsError):
+                    images.verify_archive(path, lock, extract=(arch, destination))
             wrong_index = dict(lock, index_digest="sha256:" + "0" * 64)
             with self.assertRaisesRegex(ValueError, "exact locked index"):
                 images.verify_archive(path, wrong_index)
             wrong_binary = dict(lock, binary_sha256=dict(hashes, arm64="0" * 64))
+            destination = Path(directory) / "unverified"
             with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
-                images.verify_archive(path, wrong_binary)
+                images.verify_archive(path, wrong_binary, extract=("amd64", destination))
+            self.assertFalse(destination.exists())
             layer_name = layer_descriptor["digest"].replace(":", "/")
             contents = files[f"blobs/{layer_name}"]
             files[f"blobs/{layer_name}"] = bytes([contents[0] ^ 1]) + contents[1:]

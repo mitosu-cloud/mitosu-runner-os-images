@@ -14,6 +14,7 @@ architecture=$(host_oci_architecture)
 profile=common
 runner_image=
 runner_source_digest=
+runner_archive=
 
 usage() {
   cat <<'EOF'
@@ -26,9 +27,11 @@ Options:
   --profile common|node|python
   --runner-image IMAGE             digest-pinned local or registry image
   --runner-source-digest REPO@DIGEST
+  --runner-archive PATH            verified local OCI archive for the locked runner
 
 When the checked-in runner lock is pending, both runner override options are
 required. Overrides are for local validation only and never modify the lock.
+The archive option requires a locked runner and is exclusive with overrides.
 EOF
 }
 
@@ -57,6 +60,12 @@ while (($# > 0)); do
     --runner-source-digest)
       (($# >= 2)) || die '--runner-source-digest requires a value'
       runner_source_digest=$2
+      shift 2
+      ;;
+    --runner-archive)
+      (($# >= 2)) || die '--runner-archive requires a value'
+      runner_archive=$2
+      [[ -n $runner_archive ]] || die '--runner-archive requires a value'
       shift 2
       ;;
     --help|-h)
@@ -100,6 +109,10 @@ absolute_lock="$REPOSITORY_ROOT/$lock_path"
   die "OS lock is not build-ready: $lock_path"
 
 runner_lock="$REPOSITORY_ROOT/locks/runner.json"
+if [[ -n $runner_archive && ( -n $runner_image || -n $runner_source_digest ) ]]; then
+  die '--runner-archive cannot be combined with runner overrides'
+fi
+runner_input=locked-registry
 if [[ -z $runner_image ]]; then
   [[ $(jq -r '.status' "$runner_lock") == locked ]] ||
     die 'runner lock is pending; supply an explicit local test override or publish and lock the runner image'
@@ -108,12 +121,22 @@ if [[ -z $runner_image ]]; then
 else
   [[ -n $runner_source_digest ]] ||
     die '--runner-source-digest is required with --runner-image'
+  runner_input=local-override
 fi
 
 [[ $runner_source_digest =~ ^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]] ||
   die 'runner source digest must be REPOSITORY@sha256:<64 lowercase hexadecimal characters>'
 if [[ ! $runner_image =~ @sha256:[a-f0-9]{64}$ && ! $runner_image =~ ^sha256:[a-f0-9]{64}$ ]]; then
   die 'runner image must be selected by immutable repository digest or local image ID'
+fi
+
+if [[ -n $runner_archive ]]; then
+  require_command python3
+  runner_stage=$(make_private_temp_dir archived-runner)
+  trap 'rm -rf -- "$runner_stage"' EXIT
+  python3 "$SCRIPT_DIR/verify-runner-images.py" extract-archive-runner \
+    "$runner_archive" "$architecture" "$runner_stage/mitosurunner"
+  runner_input=locked-archive
 fi
 
 "$SCRIPT_DIR/verify-os-repositories.sh" \
@@ -189,6 +212,18 @@ if [[ $profile != common ]]; then
         "$node_profile_lock")
       ;;
   esac
+fi
+
+if [[ -n $runner_archive ]]; then
+  run_podman build --arch "$architecture" --timestamp 0 \
+    --iidfile "$runner_stage/image.id" --file - "$runner_stage" <<'EOF'
+FROM scratch
+COPY mitosurunner /usr/local/bin/mitosurunner
+EOF
+  runner_image=$(<"$runner_stage/image.id")
+  runner_image=${runner_image#sha256:}
+  [[ $runner_image =~ ^[a-f0-9]{64}$ ]] || die 'invalid local runner image ID'
+  runner_image="sha256:$runner_image"
 fi
 
 build_arguments=(
@@ -305,6 +340,7 @@ jq -n \
   --arg image_digest "$image_digest" \
   --arg source_revision "$source_revision" \
   --arg runner_source_digest "$runner_source_digest" \
+  --arg runner_input "$runner_input" \
   --arg profile "$profile" \
   --arg base_image "$base_image" \
   '{
@@ -315,6 +351,7 @@ jq -n \
     local_image_digest: $image_digest,
     source_revision: $source_revision,
     runner_source_digest: $runner_source_digest,
+    runner_input: $runner_input,
     profile: $profile,
     base_image: $base_image
   }' > "$report_directory/$image_id-$architecture-build.json"

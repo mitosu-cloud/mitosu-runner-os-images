@@ -98,6 +98,15 @@ This check reads the archive locally without running any executable.
 python3 scripts/verify-runner-images.py verify-archive "$RUNNER_OCI_ARCHIVE"
 ```
 
+Use that archive to build a local workload while the runner registry is unavailable.
+The builder verifies both platforms and stages only the executable for the selected
+architecture. The report records the locked runner reference and `locked-archive`
+input. Base images and package snapshots continue to use their normal locked sources.
+
+```sh
+make build DISTRIBUTION=ubuntu-26.04 PROFILE=node RUNNER_ARCHIVE="$RUNNER_OCI_ARCHIVE"
+```
+
 After publishing the exact bytes, repeat the transport qualification against
 the immutable registry reference.
 

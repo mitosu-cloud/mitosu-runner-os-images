@@ -53,6 +53,7 @@ build:
 	  if [[ -n "$(PROFILE)" ]]; then args+=(--profile "$(PROFILE)"); fi; \
 	  if [[ -n "$(RUNNER_IMAGE)" ]]; then args+=(--runner-image "$(RUNNER_IMAGE)"); fi; \
 	  if [[ -n "$(RUNNER_SOURCE_DIGEST)" ]]; then args+=(--runner-source-digest "$(RUNNER_SOURCE_DIGEST)"); fi; \
+	  if [[ -n "$(RUNNER_ARCHIVE)" ]]; then args+=(--runner-archive "$(RUNNER_ARCHIVE)"); fi; \
 	  ./scripts/build-images.sh "$${args[@]}"
 
 smoke:
