@@ -103,11 +103,33 @@ def verify_workload(cid, arch, attestation, lock):
     verify_workload_files(reader, arch, attestation, lock)
 
 
-def verify_workload_files(reader, arch, attestation, lock):
+def require_locked_runner(lock, reference, transport):
     pinned = lock["repository"] + "@" + lock["index_digest"]
     require(lock["status"] == "locked" and lock["verified_transport"] == PROFILE
-            and lock["repository"] == RUNNER and attestation["runner_source_digest"] == pinned
-            and attestation["runner_transport"] == PROFILE, "unqualified workload runner")
+            and lock["repository"] == RUNNER and reference == pinned
+            and transport == PROFILE, "unqualified workload runner")
+
+
+def verify_local_amd64(reference, image_id, runner_source, lock):
+    require(re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@" + DIGEST, reference),
+            "an immutable workload image reference is required")
+    require_locked_runner(lock, runner_source, PROFILE)
+    labels = json.loads(docker("image", "inspect", "--format", "{{json .Config.Labels}}", reference))
+    require(isinstance(labels, dict) and labels.get("dev.mitosu.image.id") == image_id
+            and labels.get("dev.mitosu.runner.digest") == runner_source,
+            "workload image labels differ from the selected profile and locked runner")
+    with stopped_container(reference, "amd64") as cid:
+        _, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
+        marker = json.loads(raw)
+        require(marker["image_id"] == image_id and marker["architecture"] == "amd64",
+                "workload image marker differs from the selected profile or platform")
+        require_locked_runner(lock, marker["runner_source_digest"], marker["runner_transport"])
+        actual, _ = read_file(cid, RUNNER_PATH, 128 << 20)
+        require(actual == lock["binary_sha256"]["amd64"], "packaged runner binary hash mismatch")
+
+
+def verify_workload_files(reader, arch, attestation, lock):
+    require_locked_runner(lock, attestation["runner_source_digest"], attestation["runner_transport"])
     expected_target = {"amd64": "linux_x86_64", "arm64": "linux_aarch64"}[arch]
     require(attestation["guest_target"] == expected_target, "runner target differs from the pack")
     marker_hash, raw = reader(MARKER, 65536, keep_bytes=True)
@@ -303,12 +325,20 @@ if __name__ == "__main__":
     sub.add_parser("qualify").add_argument("reference")
     sub.add_parser("verify-pack").add_argument("directory", type=Path)
     sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
+    local = sub.add_parser("verify-local-amd64", help="inspect an already installed image without starting it")
+    local.add_argument("reference")
+    local.add_argument("image_id")
+    local.add_argument("runner_source")
+    local.add_argument("lock_json", type=json.loads)
     args = parser.parse_args()
     try:
         if args.operation == "qualify":
             print(json.dumps(qualify(args.reference), indent=2))
         elif args.operation == "verify-pack":
             verify_pack(args.directory)
+        elif args.operation == "verify-local-amd64":
+            verify_local_amd64(args.reference, args.image_id, args.runner_source, args.lock_json)
+            print("Verified local linux/amd64 workload runner bytes")
         else:
             verify_macos_rootfs(args.directory, load_runner_lock())
     except (KeyError, TypeError, ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:

@@ -73,6 +73,44 @@ class PackagedRunner(unittest.TestCase):
             self.verify()
 
 
+class LocalWorkload(unittest.TestCase):
+    def setUp(self):
+        self.lock = images.load_runner_lock()
+        self.source = self.lock["repository"] + "@" + self.lock["index_digest"]
+        self.image_id = "ubuntu-26.04-node"
+        self.reference = "registry.example/workload@sha256:" + "a" * 64
+        self.marker = dict(image_id=self.image_id, architecture="amd64",
+                           runner_source_digest=self.source, runner_transport=images.PROFILE)
+        self.binary_hash = self.lock["binary_sha256"]["amd64"]
+
+    def verify(self):
+        labels = json.dumps({"dev.mitosu.image.id": self.image_id, "dev.mitosu.runner.digest": self.source})
+        files = [("marker-hash", json.dumps(self.marker).encode()), (self.binary_hash, b"")]
+        with patch.object(images, "docker", return_value=labels), \
+                patch.object(images, "stopped_container", return_value=contextlib.nullcontext("container")) as stopped, \
+                patch.object(images, "read_file", side_effect=files):
+            images.verify_local_amd64(self.reference, self.image_id, self.source, self.lock)
+            stopped.assert_called_once_with(self.reference, "amd64")
+
+    def test_locked_native_runner_is_accepted(self):
+        self.verify()
+
+    def test_matching_labels_do_not_prove_runner_bytes(self):
+        self.binary_hash = self.lock["binary_sha256"]["arm64"]
+        with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
+            self.verify()
+
+    def test_marker_with_other_profile_is_rejected(self):
+        self.marker["image_id"] = "ubuntu-26.04-python"
+        with self.assertRaisesRegex(ValueError, "marker differs"):
+            self.verify()
+
+    def test_runner_source_must_match_the_qualified_lock(self):
+        self.source += "0"
+        with self.assertRaisesRegex(ValueError, "unqualified workload runner"):
+            self.verify()
+
+
 class MacGuestRootfs(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="runner-guest-test-")
