@@ -90,6 +90,17 @@ and smoke reports. The lock also records the negotiated Noise profile and the
 SHA-256 of the executable for each Linux architecture. To qualify a published
 runner index, use a Docker builder that can run amd64 and arm64 containers.
 
+Before publishing a single-layer runner OCI archive, verify the index, platform
+manifests, entrypoint and both executable hashes against the existing lock.
+This check reads the archive locally without running any executable.
+
+```sh
+python3 scripts/verify-runner-images.py verify-archive "$RUNNER_OCI_ARCHIVE"
+```
+
+After publishing the exact bytes, repeat the transport qualification against
+the immutable registry reference.
+
 ```sh
 python3 scripts/verify-runner-images.py qualify "$RUNNER_INDEX_REFERENCE" > /tmp/runner-lock.json
 diff -u locks/runner.json /tmp/runner-lock.json

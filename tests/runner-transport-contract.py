@@ -2,9 +2,11 @@
 import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +15,61 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("runner_images", ROOT / "scripts/verify-runner-images.py")
 images = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(images)
+
+
+class RunnerArchive(unittest.TestCase):
+    def test_archive_requires_the_locked_index_layers_and_binaries(self):
+        def add(archive, name, contents, mode=0o644):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(contents)
+            entry.mode = mode
+            archive.addfile(entry, io.BytesIO(contents))
+
+        def blob(contents):
+            if not isinstance(contents, bytes):
+                contents = json.dumps(contents).encode()
+            digest = hashlib.sha256(contents).hexdigest()
+            files[f"blobs/sha256/{digest}"] = contents
+            return {"digest": f"sha256:{digest}", "size": len(contents)}
+
+        files, platforms, hashes = {}, [], {}
+        for arch in ("amd64", "arm64"):
+            executable = f"runner-{arch}".encode()
+            hashes[arch] = hashlib.sha256(executable).hexdigest()
+            layer = io.BytesIO()
+            with tarfile.open(fileobj=layer, mode="w:gz") as filesystem:
+                add(filesystem, images.RUNNER_PATH.lstrip("/"), executable, mode=0o755)
+            layer_descriptor = blob(layer.getvalue())
+            platform = {"os": "linux", "architecture": arch}
+            config = blob(dict(platform, config={"Entrypoint": [images.RUNNER_PATH]}))
+            manifest = blob({"config": config, "layers": [layer_descriptor]})
+            platforms.append(dict(manifest, platform=platform))
+        index = blob({"manifests": platforms})
+        lock = dict(images.load_runner_lock(), index_digest=index["digest"], binary_sha256=hashes)
+        files["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [index]}).encode()
+        files["oci-layout"] = b'{"imageLayoutVersion":"1.0.0"}'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "runner.tar"
+
+            def write_archive():
+                with tarfile.open(path, "w:") as archive:
+                    for name, contents in files.items():
+                        add(archive, name, contents)
+
+            write_archive()
+            self.assertEqual(images.verify_archive(path, lock)["binary_sha256"], hashes)
+            wrong_index = dict(lock, index_digest="sha256:" + "0" * 64)
+            with self.assertRaisesRegex(ValueError, "exact locked index"):
+                images.verify_archive(path, wrong_index)
+            wrong_binary = dict(lock, binary_sha256=dict(hashes, arm64="0" * 64))
+            with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
+                images.verify_archive(path, wrong_binary)
+            layer_name = layer_descriptor["digest"].replace(":", "/")
+            contents = files[f"blobs/{layer_name}"]
+            files[f"blobs/{layer_name}"] = bytes([contents[0] ^ 1]) + contents[1:]
+            write_archive()
+            with self.assertRaisesRegex(ValueError, "blob hash mismatch"):
+                images.verify_archive(path, lock)
 
 
 class PackagedRunner(unittest.TestCase):

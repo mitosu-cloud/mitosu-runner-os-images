@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -23,6 +24,8 @@ MAX_VM_BINDING_BYTES = 16 * 1024
 MAX_VM_BINDING_TRANSPORT_BYTES = 64 * 1024
 GITHUB_ASSET_LIMIT = 2 * 1024**3
 MAC_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
+RUNNER_FILE_LIMIT = 128 << 20
+OCI_METADATA_LIMIT = 64 << 10
 
 
 def require(condition, message):
@@ -90,7 +93,7 @@ def qualify(reference):
                         "--entrypoint", RUNNER_PATH, image, "check-transport")
         require(result == PROFILE, f"linux/{arch} runner failed the hybrid transport check")
         with stopped_container(image, arch) as cid:
-            hashes[arch], _ = read_file(cid, RUNNER_PATH, 128 << 20)
+            hashes[arch], _ = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)
     return dict(schema_version=1, status="locked", repository=RUNNER,
                 index_digest=reference.split("@")[1], verified_transport=PROFILE,
                 binary_path=RUNNER_PATH, binary_sha256=hashes)
@@ -110,6 +113,66 @@ def require_locked_runner(lock, reference, transport):
             and transport == PROFILE, "unqualified workload runner")
 
 
+def archive_member(archive, name, limit):
+    entry = archive.getmember(name)
+    require(entry.isfile() and 0 < entry.size <= limit, f"invalid archive member {name}")
+    return entry
+
+
+def oci_blob(archive, descriptor, limit):
+    digest = descriptor["digest"]
+    require(re.fullmatch(DIGEST, digest), "invalid OCI blob digest")
+    entry = archive_member(archive, "blobs/sha256/" + digest.split(":")[1], limit)
+    require(type(descriptor["size"]) is int and descriptor["size"] == entry.size, "OCI blob size mismatch")
+    with archive.extractfile(entry) as stream:
+        actual, payload = hash_stream(stream, entry.size, keep_bytes=True)
+    require(digest == "sha256:" + actual, "OCI blob hash mismatch")
+    return payload
+
+
+def verify_archive(path, lock):
+    reference = lock["repository"] + "@" + lock["index_digest"]
+    require_locked_runner(lock, reference, PROFILE)
+    require(path.is_file() and path.stat().st_size <= 2 * RUNNER_FILE_LIMIT, "invalid runner archive size")
+    hashes = {}
+    with tarfile.open(path, "r:") as archive:
+        names = archive.getnames()
+        require(len(names) == len(set(names)), "duplicate runner archive member")
+        with archive.extractfile(archive_member(archive, "oci-layout", OCI_METADATA_LIMIT)) as stream:
+            require(json.load(stream).get("imageLayoutVersion") == "1.0.0", "invalid OCI archive layout")
+        with archive.extractfile(archive_member(archive, "index.json", OCI_METADATA_LIMIT)) as stream:
+            layout = json.load(stream)
+        require(layout.get("schemaVersion") == 2, "invalid OCI archive index")
+        roots = layout["manifests"]
+        require(len(roots) == 1 and roots[0]["digest"] == lock["index_digest"],
+                "runner archive does not contain the exact locked index")
+        index = json.loads(oci_blob(archive, roots[0], OCI_METADATA_LIMIT))
+        require(len(index["manifests"]) == 2, "expected both locked runner platforms")
+        for descriptor in index["manifests"]:
+            platform = descriptor["platform"]
+            arch = platform["architecture"]
+            require(platform["os"] == "linux" and arch in ("amd64", "arm64") and arch not in hashes,
+                    "unexpected or duplicate runner platform")
+            manifest = json.loads(oci_blob(archive, descriptor, OCI_METADATA_LIMIT))
+            config = json.loads(oci_blob(archive, manifest["config"], OCI_METADATA_LIMIT))
+            require(config["os"] == "linux" and config["architecture"] == arch, "runner platform mismatch")
+            settings = config["config"]
+            require(settings.get("Entrypoint") == [RUNNER_PATH] and not settings.get("Cmd"),
+                    "unexpected runner entrypoint or default arguments")
+            layers = manifest["layers"]
+            require(len(layers) == 1, "expected a single runner image layer")
+            layer = oci_blob(archive, layers[0], RUNNER_FILE_LIMIT)
+            with tarfile.open(fileobj=io.BytesIO(layer), mode="r:gz") as filesystem:
+                runner = RUNNER_PATH.lstrip("/")
+                require(filesystem.getnames().count(runner) == 1, "missing or duplicate runner executable")
+                entry = archive_member(filesystem, runner, RUNNER_FILE_LIMIT)
+                require(entry.mode & 0o111, "archived runner is not executable")
+                with filesystem.extractfile(entry) as stream:
+                    hashes[arch], _ = hash_stream(stream, entry.size)
+            require(hashes[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+    return {"status": "verified-archive", "reference": reference, "binary_sha256": hashes}
+
+
 def verify_local_amd64(reference, image_id, runner_source, lock):
     require(re.fullmatch(r"[a-z0-9][a-z0-9._:/-]*@" + DIGEST, reference),
             "an immutable workload image reference is required")
@@ -124,7 +187,7 @@ def verify_local_amd64(reference, image_id, runner_source, lock):
         require(marker["image_id"] == image_id and marker["architecture"] == "amd64",
                 "workload image marker differs from the selected profile or platform")
         require_locked_runner(lock, marker["runner_source_digest"], marker["runner_transport"])
-        actual, _ = read_file(cid, RUNNER_PATH, 128 << 20)
+        actual, _ = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)
         require(actual == lock["binary_sha256"]["amd64"], "packaged runner binary hash mismatch")
 
 
@@ -142,7 +205,7 @@ def verify_workload_files(reader, arch, attestation, lock):
             and marker["tool_user"]["gid"] == attestation["tool_gid"]
             and sorted(marker["capabilities"]) == sorted(attestation["capabilities"]),
             "image marker platform, identity or capabilities differ")
-    actual, _ = reader(RUNNER_PATH, 128 << 20)
+    actual, _ = reader(RUNNER_PATH, RUNNER_FILE_LIMIT)
     require(actual == lock["binary_sha256"][arch], "packaged runner binary hash mismatch")
 
 
@@ -323,6 +386,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     sub.add_parser("qualify").add_argument("reference")
+    sub.add_parser("verify-archive", help="check both runner binaries against the lock before publishing").add_argument(
+        "path", type=Path,
+    )
     sub.add_parser("verify-pack").add_argument("directory", type=Path)
     sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
     local = sub.add_parser("verify-local-amd64", help="inspect an already installed image without starting it")
@@ -334,6 +400,8 @@ if __name__ == "__main__":
     try:
         if args.operation == "qualify":
             print(json.dumps(qualify(args.reference), indent=2))
+        elif args.operation == "verify-archive":
+            print(json.dumps(verify_archive(args.path, load_runner_lock()), indent=2))
         elif args.operation == "verify-pack":
             verify_pack(args.directory)
         elif args.operation == "verify-local-amd64":
