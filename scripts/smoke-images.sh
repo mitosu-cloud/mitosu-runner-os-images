@@ -248,7 +248,7 @@ if [[ -n $acp_application_root ]]; then
     'test "$(stat -c "%u:%g:%a" "$ACP_APPLICATION_ROOT")" = 1000:1000:750 && test "$(stat -c "%u:%g:%a" "$ACP_PACKAGE_CACHE_ROOT")" = 1000:1000:750'
 fi
 
-run_podman run --rm --network none --read-only \
+run_podman run --rm --interactive --network none --read-only \
   --security-opt no-new-privileges \
   --user 0:0 \
   --env HOME=/home/mitosu \
@@ -269,8 +269,8 @@ run_podman run --rm --network none --read-only \
   --tmpfs /var/cache/mitosu:rw,mode=0750 \
   --tmpfs /run:rw,mode=0755 \
   --tmpfs /tmp:rw,mode=1777 \
-  --volume "$REPOSITORY_ROOT/tests/common/smoke.sh:/opt/mitosu-common-smoke:ro" \
   "$image_reference" -c \
-  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /bin/bash /opt/mitosu-common-smoke'
+  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /bin/bash -s' \
+  < "$REPOSITORY_ROOT/tests/common/smoke.sh"
 
 status=passed
