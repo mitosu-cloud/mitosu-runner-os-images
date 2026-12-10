@@ -497,11 +497,66 @@ pass 'Pages staging preserves prior signed packs beside the current release'
 
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
 awk '
-  /gh attestation verify/ { provenance = NR }
+  /verify-runtime-image-provenance.sh/ { provenance = NR }
   /verify-runner-images.py verify-pack/ { contents = NR }
   /name: Revalidate, sign, and stage/ { signing = NR }
   END { exit !(provenance > 0 && contents > provenance && signing > contents) }
 ' "$workflow" || fail 'protected signing must verify provenance and packaged runner bytes'
+mkdir -m 0700 "$staging/provenance-bin" "$staging/provenance-fixture"
+cat >"$staging/provenance-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 9 && $1 == attestation && $2 == verify ]]
+[[ $4 == --repo && $6 == --signer-workflow && $8 == --predicate-type ]]
+[[ $9 == https://slsa.dev/provenance/v1 ]]
+[[ $7 == "$5/.github/workflows/"* ]]
+printf '%s %s\n' "$3" "$7" >> "$FIXTURE_PROVENANCE_CALLS"
+case "$3" in
+  oci://ghcr.io/mitosu-cloud/runner-os@*)
+    [[ $7 == mitosu-cloud/mitosu-runner-os-images/.github/workflows/self-hosted-publish.yml ]]
+    ;;
+  oci://ghcr.io/mitosu-cloud/openshell-supervisor@*)
+    [[ $7 == mitosu-cloud/mitosu-runner-os-images/.github/workflows/openshell-control-images.yml ]]
+    ;;
+  oci://ghcr.io/mitosu-cloud/openshell-sandbox@*)
+    [[ $7 == mitosu-cloud/openshell/.github/workflows/mitosu-runtime-images.yml ]]
+    ;;
+  *) exit 1 ;;
+esac
+[[ ${FIXTURE_PROVENANCE_ALLOWED:-true} == true ]]
+EOF
+chmod 0700 "$staging/provenance-bin/gh"
+fixture_provenance_calls="$staging/provenance-calls"
+provenance_manifest="$staging/provenance-fixture/manifest.json"
+digest=$(printf '%064d' 1)
+jq -n --arg digest "$digest" '
+  {oci_images: (["runner-os", "openshell-supervisor", "openshell-sandbox"]
+    | map({reference: ("ghcr.io/mitosu-cloud/" + . + "@sha256:" + $digest)}))}
+' > "$provenance_manifest"
+run_provenance_fixture() {
+  PATH="$staging/provenance-bin:$PATH" FIXTURE_PROVENANCE_CALLS="$fixture_provenance_calls" \
+    "$REPOSITORY_ROOT/scripts/verify-runtime-image-provenance.sh" "$staging/provenance-fixture"
+}
+run_provenance_fixture || fail 'approved producer provenance was rejected'
+[[ $(wc -l < "$fixture_provenance_calls") -eq 4 ]] ||
+  fail 'producer provenance verification did not check each image and the alternate control workflow'
+if FIXTURE_PROVENANCE_ALLOWED=false run_provenance_fixture; then
+  fail 'runtime image provenance verification tolerated a rejected producer'
+fi
+cp "$provenance_manifest" "$staging/provenance-original.json"
+for ref in 'ghcr.io/mitosu-cloud/runner-os:latest' \
+           "ghcr.io/mitosu-cloud/other@sha256:$digest"; do
+  jq -n --arg ref "$ref" '{oci_images: [{reference: $ref}]}' > "$provenance_manifest"
+  if run_provenance_fixture >/dev/null 2>&1; then
+    fail 'runtime image provenance verification accepted a mutable or unrecognized image'
+  fi
+done
+jq '.oci_images += [{reference: null}]' "$staging/provenance-original.json" > "$provenance_manifest"
+if run_provenance_fixture >/dev/null 2>&1; then
+  fail 'runtime image provenance verification ignored an invalid image reference'
+fi
+pass 'runtime image provenance is restricted to the approved producer workflows'
+
 stage_workflow="$REPOSITORY_ROOT/.github/workflows/stage-runtime-pack-candidate.yml"
 publish_workflow="$REPOSITORY_ROOT/.github/workflows/self-hosted-publish.yml"
 control_workflow="$REPOSITORY_ROOT/.github/workflows/openshell-control-images.yml"
@@ -674,8 +729,8 @@ grep -Fq 'push-to-registry: true' "$publish_workflow" ||
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
 [[ $(grep -Fc 'HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}' \
-  "$publish_workflow") -eq 3 ]] ||
-  fail 'provenance credential setup, use, and cleanup do not share the isolated home'
+  "$publish_workflow") -eq 4 ]] ||
+  fail 'provenance credential setup, use, verification and cleanup do not share the isolated home'
 # The workflow shell variable must remain literal here.
 # shellcheck disable=SC2016
 grep -Fq 'rm -f -- "$HOME/.docker/config.json"' "$publish_workflow" ||

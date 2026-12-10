@@ -296,10 +296,7 @@ jobs:
             docker logout ghcr.io >/dev/null 2>&1 || true
           }
           trap cleanup_registry EXIT
-          while IFS= read -r reference; do
-            gh attestation verify "oci://$reference" \
-              --owner mitosu-cloud
-          done < <(jq -er '.oci_images[].reference' "$pack/manifest.json")
+          ./scripts/verify-runtime-image-provenance.sh "$pack"
           python3 ./scripts/verify-runner-images.py verify-pack "$pack"
           cleanup_registry
           trap - EXIT

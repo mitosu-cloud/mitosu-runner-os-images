@@ -216,6 +216,13 @@ and GID used by the daemon. A candidate with a missing or mismatched binding
 stops before protected signing. Supply the binding as
 `runner_rootfs_<image-id>_aarch64_binding` alongside the corresponding disk.
 
+Before signing, verify the SLSA build provenance for each immutable image
+against its producer workflow. Workloads use the runner OS publication workflow.
+OpenShell control images use the control-image workflow in this repository or
+the runtime-image workflow in the OpenShell fork. Producers verify their own
+attestations against the workflow path and exact workflow revision before
+emitting a release report.
+
 The protected job checks SHA-256 and SHA-512 of the staged candidate archive.
 It verifies an independent ML-DSA-87 approval over those digests, the exact
 manifest bytes through SHA-512, the release tag, the source commit and the
