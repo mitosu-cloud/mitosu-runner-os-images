@@ -57,7 +57,8 @@ xargs -r -n 3 -P 4 sh -eu -c '
   if ! download 0 15 "$uri"; then
     relative=${uri#https://snapshot.ubuntu.com/ubuntu/}
     relative=${relative#*/}
-    if ! download 0 15 "$mirror/$relative"; then
+    if ! download 0 15 "$mirror/$relative" &&
+       ! download 0 15 "https://launchpad.net/ubuntu/+archive/primary/+files/${relative##*/}"; then
       download 4 45 "$uri"
     fi
   fi

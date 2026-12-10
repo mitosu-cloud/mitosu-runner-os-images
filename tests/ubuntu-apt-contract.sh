@@ -51,7 +51,7 @@ case "$1" in
     test "$2" = 'APT::Update::Error-Mode=any'
     test "$3" = update
     case "$APT_RESULT" in
-      matching|mirror|unsafe-plan|bad-package) cp "$APT_FIXTURE/locked" "$APT_FIXTURE/lists/InRelease" ;;
+      matching|mirror|launchpad|unsafe-plan|bad-package) cp "$APT_FIXTURE/locked" "$APT_FIXTURE/lists/InRelease" ;;
       changed) printf 'different metadata\n' > "$APT_FIXTURE/lists/InRelease" ;;
       missing) ;;
       failed) exit 100 ;;
@@ -81,6 +81,10 @@ case "$APT_RESULT" in
     test "${12}" = https://archive.ubuntu.com/ubuntu/pool/main/e/example/example.deb
     touch "$APT_FIXTURE/mirror-used"
     ;;
+  launchpad)
+    test "${12}" = https://launchpad.net/ubuntu/+archive/primary/+files/example.deb
+    touch "$APT_FIXTURE/launchpad-used"
+    ;;
   matching)
     test "${12}" = https://snapshot.ubuntu.com/ubuntu/20260724T000000Z/pool/main/e/example/example.deb
     ;;
@@ -101,6 +105,9 @@ test -f "$staging/installed"
 rm "$staging/installed"
 APT_RESULT=mirror sh "$staging/install.sh" example=1 >/dev/null
 test -f "$staging/installed" && test -f "$staging/mirror-used"
+rm "$staging/installed"
+APT_RESULT=launchpad sh "$staging/install.sh" example=1 >/dev/null
+test -f "$staging/installed" && test -f "$staging/launchpad-used"
 rm "$staging/installed"
 for status in changed missing failed unsafe-plan bad-package; do
   if APT_RESULT=$status sh "$staging/install.sh" example=1 > "$staging/refused" 2>&1; then

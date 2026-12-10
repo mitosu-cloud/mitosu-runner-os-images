@@ -63,7 +63,8 @@ Snapshot requests retry transient failures and still require the exact locked me
 APT derives the package download plan from those verified indexes. The build
 fetches up to four packages at a time and checks each SHA-256 before installation.
 On a failed package request it can fetch the same bytes from Canonical's
-architecture-specific package mirror, using the original SHA-256 from the snapshot.
+architecture-specific package mirror or Ubuntu's primary Launchpad archive.
+Both routes use the original SHA-256 from the snapshot.
 The CA bundle is mounted only during each install step. Set
 `MITOSU_BUILD_CA_BUNDLE` if your builder uses a different PEM bundle than the
 system default.
