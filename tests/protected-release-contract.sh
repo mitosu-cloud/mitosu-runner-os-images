@@ -540,6 +540,12 @@ grep -Fq "inputs.target_os == 'macos' && needs.verify-darwin-runtime.result == '
   fail 'macOS packs may reach signing without successful native verification'
 grep -Fq 'native-runtime-source/pack" --verify-darwin-signatures' "$workflow" ||
   fail 'native verification does not check signatures on the packaged executables'
+awk '
+  /^  verify-darwin-runtime:/ { native = NR }
+  /verify-runner-images.py verify-macos-rootfs/ { rootfs = NR }
+  /^  sign-runtime-pack:/ { sign = NR }
+  END { exit !(native > 0 && rootfs > native && sign > rootfs) }
+' "$workflow" || fail 'protected signing requires inspection of the actual macOS guest filesystems'
 grep -Fq -- '--draft=false' "$workflow" ||
   fail 'release is not finalized after draft byte verification'
 grep -Fq 'scripts/fetch-runtime-pack-release.py' "$workflow" ||

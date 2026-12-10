@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +70,105 @@ class PackagedRunner(unittest.TestCase):
     def test_incorrect_source_claim(self):
         self.claim["runner_source_digest"] += "0"
         with self.assertRaisesRegex(ValueError, "unqualified"):
+            self.verify()
+
+
+class MacGuestRootfs(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="runner-guest-test-")
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.pack = self.directory / "pack"
+        self.pack.mkdir()
+        self.lock = images.load_runner_lock()
+        self.runner = b"expected ARM64 runner bytes"
+        self.lock["binary_sha256"]["arm64"] = hashlib.sha256(self.runner).hexdigest()
+        self.manifest = dict(target_os="macos", target_arch="aarch64", oci_images=[], artifacts=[])
+        self.make_workload("ubuntu-26.04-node", compressed=False)
+        self.make_workload("ubuntu-26.04-python", compressed=True)
+
+    def make_workload(self, image_id, compressed, *, runner=True, executable=True, marker=True):
+        with tempfile.TemporaryDirectory(dir=self.directory) as files:
+            files = Path(files)
+            runner_path = files / images.RUNNER_PATH.lstrip("/")
+            runner_path.parent.mkdir(parents=True)
+            if runner:
+                runner_path.write_bytes(self.runner)
+                runner_path.chmod(0o755 if executable else 0o644)
+            marker_path = files / images.MARKER.lstrip("/")
+            marker_path.parent.mkdir(parents=True)
+            image_marker = json.loads((ROOT / "tests/common/image-marker.valid.json").read_bytes())
+            image_marker.update(image_id=image_id, architecture="arm64",
+                                runner_source_digest=self.lock["repository"] + "@" + self.lock["index_digest"])
+            approved = json.dumps(image_marker).encode()
+            marker_path.write_bytes(approved if marker else approved + b" ")
+            claim = {key: image_marker[key] for key in (
+                "image_id", "profile_revision", "runner_protocol", "runner_transport",
+                "runner_source_digest", "toolchains", "capabilities")}
+            claim.update(tool_uid=1000, tool_gid=1000, guest_target="linux_aarch64",
+                         marker_sha256=hashlib.sha256(approved).hexdigest())
+            record = {"attestation": claim}
+            name = f"runner_rootfs_{image_id}_aarch64"
+            disk = self.directory / f"{name}.ext4"
+            disk.unlink(missing_ok=True)
+            subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", files, disk, "16M"],
+                           capture_output=True, check=True)
+        data = disk.read_bytes()
+        artifact = {"name": name, "path": disk.name, "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(), "executable": False}
+        if compressed:
+            encoded = subprocess.check_output(["zstd", "--quiet", "--stdout", disk])
+            artifact["transport"] = {"compression": "zstd", "path": disk.name + ".zst",
+                                     "size": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest()}
+            (self.pack / artifact["transport"]["path"]).write_bytes(encoded)
+        else:
+            disk.replace(self.pack / disk.name)
+        self.manifest["oci_images"] = [item for item in self.manifest["oci_images"]
+                                       if item["attestation"]["image_id"] != image_id] + [record]
+        self.manifest["artifacts"] = [item for item in self.manifest["artifacts"] if item["name"] != name] + [artifact]
+        return artifact
+
+    def verify(self):
+        (self.pack / "manifest.json").write_text(json.dumps(self.manifest))
+        images.verify_macos_rootfs(self.pack, self.lock)
+
+    def test_reads_raw_and_compressed_ext4_contents(self):
+        self.verify()
+
+    def test_rehashed_rootfs_with_alternate_runner_is_rejected(self):
+        self.runner = b"wrong ARM64 runner bytes"
+        self.make_workload("ubuntu-26.04-python", compressed=True)
+        with self.assertRaisesRegex(ValueError, "runner binary hash mismatch"):
+            self.verify()
+
+    def test_rehashed_rootfs_with_altered_marker_is_rejected(self):
+        self.make_workload("ubuntu-26.04-node", compressed=False, marker=False)
+        with self.assertRaisesRegex(ValueError, "marker hash mismatch"):
+            self.verify()
+
+    def test_missing_or_nonexecutable_runner_is_rejected(self):
+        for available, error in [(False, "missing guest file"), (True, "runner must be executable")]:
+            with self.subTest(available=available):
+                self.make_workload("ubuntu-26.04-node", compressed=False, runner=available, executable=False)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.verify()
+
+    def test_zstd_frames_are_pinned_and_bounded(self):
+        artifact = self.manifest["artifacts"][1]
+        source = self.pack / artifact["transport"]["path"]
+        source.write_bytes(source.read_bytes() * 2)
+        with self.assertRaisesRegex(ValueError, "exceeds its declared size"):
+            self.verify()
+        artifact["transport"]["size"] = source.stat().st_size
+        with self.assertRaisesRegex(ValueError, "compressed rootfs SHA-256 mismatch"):
+            self.verify()
+        artifact["transport"]["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "exactly one zstd frame"):
+            self.verify()
+
+    def test_both_required_workloads_must_be_present(self):
+        self.manifest["oci_images"].pop()
+        with self.assertRaisesRegex(ValueError, "Node and Python workloads"):
             self.verify()
 
 

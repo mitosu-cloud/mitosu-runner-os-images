@@ -106,12 +106,12 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
-          sudo apt-get install --yes jq python3-jsonschema shellcheck zstd
+          sudo apt-get install --yes e2fsprogs jq python3-jsonschema shellcheck zstd
           make test
           make lint
 
   verify-darwin-runtime:
-    name: Verify Apple Silicon runtime signatures
+    name: Verify Apple Silicon runtime and guest filesystems
     needs: validate-candidate
     if: ${{ inputs.target_os == 'macos' }}
     runs-on: macos-26
@@ -133,6 +133,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = arm64
           command -v zstd >/dev/null || brew install zstd
+          if ! brew list --versions e2fsprogs >/dev/null; then
+            brew install e2fsprogs
+          fi
+          printf '%s/sbin\n' "$(brew --prefix e2fsprogs)" >> "$GITHUB_PATH"
 
       - name: Download immutable candidate artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -142,7 +146,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.candidate_run_id }}
 
-      - name: Verify staged native signatures
+      - name: Verify staged native signatures and guest filesystems
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
@@ -162,6 +166,8 @@ jobs:
           ./scripts/extract-runtime-pack-candidate.py "$candidate" "$RUNNER_TEMP/native-runtime-source"
           python3 ./scripts/verify-openshell-driver-provenance.py \
             "$RUNNER_TEMP/native-runtime-source/pack" --verify-darwin-signatures
+          python3 ./scripts/verify-runner-images.py verify-macos-rootfs \
+            "$RUNNER_TEMP/native-runtime-source/pack"
 
   sign-runtime-pack:
     name: Validate, sign, and stage reviewed runtime pack

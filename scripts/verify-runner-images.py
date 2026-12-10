@@ -5,17 +5,21 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 PROFILE = "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"
 RUNNER = "ghcr.io/mitosu-cloud/mitosurunner"
 RUNNER_PATH = "/usr/local/bin/mitosurunner"
 MARKER = "/usr/share/mitosu/image.json"
 DIGEST = r"sha256:[a-f0-9]{64}"
+MAX_ROOTFS_BYTES = 32 * 1024**3
+MAC_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
 
 
 def require(condition, message):
@@ -51,13 +55,8 @@ def read_file(cid, path, limit, keep_bytes=False):
                 entry = archive.next()
                 require(entry is not None and entry.isfile() and Path(entry.name).name == Path(path).name
                         and 0 < entry.size <= limit, f"invalid image file at {path}")
-                digest = hashlib.sha256()
-                content = bytearray()
                 with archive.extractfile(entry) as stream:
-                    for chunk in iter(lambda: stream.read(65536), b""):
-                        digest.update(chunk)
-                        if keep_bytes:
-                            content.extend(chunk)
+                    result = hash_stream(stream, entry.size, keep_bytes=keep_bytes)
                 require(archive.next() is None, f"unexpected files alongside {path}")
             while proc.stdout.read(65536):
                 pass
@@ -65,7 +64,7 @@ def read_file(cid, path, limit, keep_bytes=False):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    return digest.hexdigest(), content
+    return result
 
 
 def qualify(reference):
@@ -95,13 +94,20 @@ def qualify(reference):
 
 
 def verify_workload(cid, arch, attestation, lock):
+    def reader(path, limit, keep_bytes=False):
+        return read_file(cid, path, limit, keep_bytes=keep_bytes)
+
+    verify_workload_files(reader, arch, attestation, lock)
+
+
+def verify_workload_files(reader, arch, attestation, lock):
     pinned = lock["repository"] + "@" + lock["index_digest"]
     require(lock["status"] == "locked" and lock["verified_transport"] == PROFILE
             and lock["repository"] == RUNNER and attestation["runner_source_digest"] == pinned
             and attestation["runner_transport"] == PROFILE, "unqualified workload runner")
     expected_target = {"amd64": "linux_x86_64", "arm64": "linux_aarch64"}[arch]
     require(attestation["guest_target"] == expected_target, "runner target differs from the pack")
-    marker_hash, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
+    marker_hash, raw = reader(MARKER, 65536, keep_bytes=True)
     require(marker_hash == attestation["marker_sha256"], "signed image marker hash mismatch")
     marker = json.loads(raw)
     for field in ("image_id", "profile_revision", "runner_protocol", "runner_transport",
@@ -111,13 +117,131 @@ def verify_workload(cid, arch, attestation, lock):
             and marker["tool_user"]["gid"] == attestation["tool_gid"]
             and sorted(marker["capabilities"]) == sorted(attestation["capabilities"]),
             "image marker platform, identity or capabilities differ")
-    actual, _ = read_file(cid, RUNNER_PATH, 128 << 20)
+    actual, _ = reader(RUNNER_PATH, 128 << 20)
     require(actual == lock["binary_sha256"][arch], "packaged runner binary hash mismatch")
+
+
+def artifact_path(directory, relative):
+    path = PurePosixPath(relative)
+    require(path.parts and not path.is_absolute() and ".." not in path.parts,
+            "unsafe rootfs artifact path")
+    for part in path.parts:
+        directory /= part
+        require(not directory.is_symlink(), "rootfs artifact path traverses a symlink")
+    require(directory.is_file(), "rootfs artifact is missing or not a regular file")
+    return directory
+
+
+def hash_stream(stream, size, *, sparse=None, keep_bytes=False):
+    digest = hashlib.sha256()
+    read = 0
+    content = bytearray()
+    while block := stream.read(min(1024 * 1024, size - read + 1)):
+        read += len(block)
+        require(read <= size, "rootfs or guest file exceeds its declared size")
+        digest.update(block)
+        if keep_bytes:
+            content.extend(block)
+        if sparse is not None:
+            if block.strip(b"\0"):
+                sparse.write(block)
+            else:
+                sparse.seek(len(block), os.SEEK_CUR)
+    require(read == size, "rootfs or guest file does not match its declared size")
+    if sparse is not None:
+        sparse.truncate(size)
+    return digest.hexdigest(), content
+
+
+@contextmanager
+def verified_rootfs(directory, artifact):
+    size = artifact["size"]
+    require(artifact["executable"] is False and type(size) is int and 0 < size <= MAX_ROOTFS_BYTES,
+            "invalid rootfs artifact size or mode")
+    transport = artifact.get("transport")
+    if transport is None:
+        source = artifact_path(directory, artifact["path"])
+        with source.open("rb") as stream:
+            actual, _ = hash_stream(stream, size)
+        require(actual == artifact["sha256"], "rootfs SHA-256 mismatch")
+        yield source
+        return
+
+    compressed_size = transport["size"]
+    require(transport["compression"] == "zstd" and type(compressed_size) is int
+            and 0 < compressed_size < 2 * 1024**3, "invalid rootfs transport")
+    source = artifact_path(directory, transport["path"])
+    with source.open("rb") as stream:
+        compressed_hash, _ = hash_stream(stream, compressed_size)
+    require(compressed_hash == transport["sha256"], "compressed rootfs SHA-256 mismatch")
+    frames = subprocess.run(["zstd", "--list", "--quiet", source],
+                            capture_output=True, text=True, check=True, timeout=60).stdout.splitlines()
+    require(len(frames) == 2 and frames[1].split()[:2] == ["1", "0"],
+            "rootfs must contain exactly one zstd frame without skippable frames")
+    with tempfile.TemporaryDirectory(prefix="mitosu-rootfs-") as scratch:
+        expanded = Path(scratch) / "guest.ext4"
+        with expanded.open("xb") as disk, subprocess.Popen(
+                ["zstd", "--decompress", "--stdout", "--quiet", "--memory=64MB", source],
+                stdout=subprocess.PIPE) as process:
+            try:
+                actual, _ = hash_stream(process.stdout, size, sparse=disk)
+                require(process.wait(timeout=60) == 0, "rootfs transport decompression failed")
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        require(actual == artifact["sha256"], "rootfs SHA-256 mismatch")
+        yield expanded
+
+
+def read_guest_file(rootfs, path, limit, keep_bytes=False):
+    env = dict(os.environ, LC_ALL="C")
+    # Read through userspace without mounting the candidate or running guest code.
+    metadata = subprocess.check_output(
+        ["debugfs", "-R", f"stat {path}", rootfs],
+        env=env, text=True, stderr=subprocess.DEVNULL, timeout=20)
+    mode = re.search(r"Type: regular\s+Mode:\s+([0-7]+)", metadata)
+    size = re.search(r"\bSize:\s*([0-9]+)", metadata)
+    require(mode is not None and size is not None and 0 < int(size[1]) <= limit,
+            f"invalid or missing guest file: {path}")
+    if path == RUNNER_PATH:
+        permissions = int(mode[1], 8)
+        require(permissions & 0o111 and not permissions & 0o6000,
+                "guest runner must be executable without a set-ID bit")
+    with subprocess.Popen(["debugfs", "-R", f"cat {path}", rootfs],
+                          env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            result = hash_stream(process.stdout, int(size[1]), keep_bytes=keep_bytes)
+            require(process.wait(timeout=20) == 0, f"could not read guest file: {path}")
+            return result
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def verify_macos_rootfs(directory, lock):
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    require((manifest["target_os"], manifest["target_arch"]) == ("macos", "aarch64"),
+            "rootfs qualification requires a macOS ARM64 runtime pack")
+    records = [entry["attestation"] for entry in manifest["oci_images"]
+               if entry.get("attestation") is not None]
+    ids = {record["image_id"] for record in records}
+    require(MAC_WORKLOADS <= ids and len(ids) == len(records),
+            "macOS rootfs requires distinct attested Node and Python workloads")
+    for record in records:
+        name = f"runner_rootfs_{record['image_id']}_aarch64"
+        rootfs = [item for item in manifest["artifacts"] if item["name"] == name]
+        require(len(rootfs) == 1, f"expected exactly one guest rootfs: {name}")
+        with verified_rootfs(directory, rootfs[0]) as disk:
+            def reader(path, limit, keep_bytes=False):
+                return read_guest_file(disk, path, limit, keep_bytes)
+
+            verify_workload_files(reader, "arm64", record, lock)
+        print("Verified packaged runner and image marker in", name)
 
 
 def verify_pack(directory):
     manifest = json.loads((directory / "manifest.json").read_bytes())
-    lock = json.loads((Path(__file__).resolve().parents[1] / "locks/runner.json").read_bytes())
+    lock = load_runner_lock()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}[manifest["target_arch"]]
     records = [entry for entry in manifest["oci_images"] if entry.get("attestation") is not None]
     require(records, "missing attested workload images")
@@ -131,16 +255,23 @@ def verify_pack(directory):
         print("Verified packaged runner in", ref)
 
 
+def load_runner_lock():
+    return json.loads((Path(__file__).resolve().parents[1] / "locks/runner.json").read_bytes())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     sub.add_parser("qualify").add_argument("reference")
     sub.add_parser("verify-pack").add_argument("directory", type=Path)
+    sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         if args.operation == "qualify":
             print(json.dumps(qualify(args.reference), indent=2))
-        else:
+        elif args.operation == "verify-pack":
             verify_pack(args.directory)
+        else:
+            verify_macos_rootfs(args.directory, load_runner_lock())
     except (KeyError, TypeError, ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

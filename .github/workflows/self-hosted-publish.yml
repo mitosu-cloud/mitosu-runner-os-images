@@ -93,7 +93,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          for tool in curl gh git jq jsonschema podman realpath; do
+          for tool in curl debugfs gh git jq jsonschema mke2fs podman realpath; do
             command -v "$tool"
           done
           if [[ "$ARCHITECTURE" == arm64 || "$ARCHITECTURE" == both ]]; then
