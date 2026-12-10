@@ -224,6 +224,7 @@ reported_transport=$(run_podman run --rm --network none --read-only \
 runner_transport=$reported_transport
 
 if [[ $family == ubuntu ]]; then
+  # shellcheck disable=SC2016 # The loop runs inside the container.
   run_podman run --rm --network none --read-only \
     --user 0:0 --entrypoint /bin/sh "$image_reference" -c \
     'for path in /run/ubuntu-archive/dists /run/secrets/ubuntu_ca \
