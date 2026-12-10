@@ -13,7 +13,7 @@ usage() {
   cat <<'EOF'
 usage:
   runtime-pack-approval.sh sign SOURCE_SHA TAG RUN_ID ARCHIVE_SHA256 ARCHIVE_SHA512 MANIFEST APPROVAL_PUBLIC_DER APPROVAL_PRIVATE_PEM
-  runtime-pack-approval.sh verify SOURCE_SHA TAG RUN_ID ARCHIVE_SHA256 ARCHIVE_SHA512 MANIFEST
+  runtime-pack-approval.sh verify SOURCE_SHA TAG RUN_ID ARCHIVE_SHA256 ARCHIVE_SHA512 MANIFEST [--print-manifest-sha512]
 
 Sign prints a detached base64 approval. Verify reads APPROVAL_B64, APPROVAL_PIN_B64
 and PACK_PIN_B64 from the environment. The two public pins must be different.
@@ -26,7 +26,10 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 fi
 case "${1:-}" in
   sign) [[ $# -eq 9 ]] || die 'expected the reviewed release inputs and both approval keys' ;;
-  verify) [[ $# -eq 7 ]] || die 'expected the reviewed release inputs' ;;
+  verify)
+    [[ $# -eq 7 || ( $# -eq 8 && ${8:-} == --print-manifest-sha512 ) ]] ||
+      die 'expected the reviewed release inputs'
+    ;;
   *) usage >&2; exit 2 ;;
 esac
 
@@ -100,4 +103,7 @@ openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$public_key" \
 if [[ $mode == sign ]]; then
   openssl base64 -A -in "$staging/signature"
   printf '\n'
+fi
+if [[ $mode == verify && ${8:-} == --print-manifest-sha512 ]]; then
+  printf '%s\n' "$manifest_sha512"
 fi

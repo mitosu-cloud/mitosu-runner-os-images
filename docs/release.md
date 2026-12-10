@@ -77,6 +77,20 @@ commit. The supervisor must also contain the driver's
 `--parent-liveness-stdin` contract. Reused or merely asserted embedded bytes are
 rejected before the signing key is injected.
 
+Set the protected workflow's `target_os` to `macos` for an Apple Silicon
+candidate. The pack must carry the ARM64 OpenShell driver with the macOS
+embedded libraries, the native libkrun VM host and libraries, the scoped
+sync binding, and both attested ARM64 workload rootfs images and their
+bindings. Sign the native executables before assembling the pack so the
+bindings identify the final bytes. Before the release signing job can run,
+an Apple Silicon verifier checks the staged archive against both approved
+hashes without running its payloads.
+It requires a valid Tlaloc Developer ID Application signature and the
+Hypervisor entitlement on both VM executables. The Linux release path keeps
+the existing independent archive approval and provenance checks. The signer
+uses one private copy of the approved manifest for both detached signatures
+on either platform.
+
 The agent authenticates transport bytes before bounded in-process expansion,
 then verifies expanded bytes before atomic publication. Its storage admission
 covers all expanded files plus the largest temporary compressed file and

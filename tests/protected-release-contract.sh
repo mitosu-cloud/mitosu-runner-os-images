@@ -244,6 +244,118 @@ if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" -
 fi
 pass 'production GitHub packs require compressed flat assets and preserve workload attestations'
 
+mac_pack="$staging/macos-production"
+python3 - "$staging" "$mac_pack" <<'PYTHON'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+fixture, pack = map(Path, sys.argv[1:])
+pack.mkdir()
+embedded = fixture / "embedded-runtime"
+provenance = json.loads((fixture / "openshell-driver-vm-provenance.json").read_text())
+manifest = json.loads((fixture / "current-manifest.json").read_text())
+manifest.update(pack_id="fixture-macos-aarch64", target_os="macos", target_arch="aarch64", artifacts=[])
+
+macho = bytes.fromhex("cffaedfe0c0000010000000002000000") + b"\0" * 16
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def write(name, data, executable=False):
+    path = pack / name
+    path.write_bytes(data)
+    path.chmod(0o555 if executable else 0o444)
+    manifest["artifacts"].append({
+        "name": name, "path": name, "size": len(data), "sha256": digest(data), "executable": executable,
+    })
+
+def write_json(name, value):
+    write(name, json.dumps(value).encode())
+
+driver_payload = macho + b"0.1.0+g111111111"
+libraries = {"libkrun.so": "libkrun.dylib", "libkrunfw.so.5": "libkrunfw.5.dylib"}
+for item in provenance["embedded_runtime"]["artifacts"]:
+    original = item["name"].removesuffix(".zst")
+    expanded = (embedded / original).read_bytes()
+    if original in libraries:
+        item["name"] = libraries[original] + ".zst"
+        expanded = macho + expanded
+    compressed = subprocess.check_output(["zstd", "--quiet", "--stdout"], input=expanded)
+    item.update(compressed_bytes=len(compressed), compressed_sha256=digest(compressed),
+                expanded_bytes=len(expanded), expanded_sha256=digest(expanded))
+    driver_payload += compressed
+provenance.update(driver_sha256=digest(driver_payload), driver_bytes=len(driver_payload))
+write("openshell_driver_vm", driver_payload, True)
+write_json("openshell_driver_vm_provenance", provenance)
+host, libkrun = macho + b"host", macho + b"library"
+write("runner_vm_host", host, True)
+write("libkrun", libkrun)
+write("libkrunfw", macho + b"firmware")
+write_json("libkrun_runtime_binding", {
+    "scoped_sync_abi": 1,
+    "stage_isolation_abi": 1,
+    "dirty_object_limit_per_writable_device": 128,
+    "worker_sha256": digest(host),
+    "library_sha256": digest(libkrun),
+})
+for image in manifest["oci_images"]:
+    if not image.get("attestation"):
+        continue
+    record = image["attestation"]
+    image["name"] = image["name"].replace("x86_64", "aarch64")
+    record["guest_target"] = "linux_aarch64"
+    name = f"runner_rootfs_{record['image_id']}_aarch64"
+    rootfs = name.encode()
+    write(name, rootfs)
+    write_json(name + "_binding", {
+        "schema_version": 1,
+        "guest_arch": "aarch64",
+        "image_reference": image["reference"],
+        "rootfs_sha256": digest(rootfs),
+        **{key: record[key] for key in ("marker_sha256", "tool_uid", "tool_gid")},
+    })
+(pack / "manifest.json").write_text(json.dumps(manifest))
+PYTHON
+mac_validator="$qualified/scripts/validate-production-runtime-pack.sh"
+"$mac_validator" --pack-dir "$mac_pack" --target-os macos >/dev/null
+if "$mac_validator" --pack-dir "$mac_pack" >"$staging/mac-target.log" 2>&1; then
+  fail 'macOS package bypassed the explicit release platform'
+fi
+grep -Fq 'candidate platform differs' "$staging/mac-target.log" ||
+  fail 'the platform mismatch did not stop validation'
+pass 'macOS validates both VM modes and requires its own release target'
+
+mac_compressed="$staging/macos-github"
+mac_artifacts=()
+while IFS=$'\t' read -r name path executable; do
+  mac_artifacts+=(--artifact "$name" "$mac_pack/$path" "$path" "$executable")
+done < <(jq -r '.artifacts[] | [.name, .path, .executable] | @tsv' "$mac_pack/manifest.json")
+jq '.oci_images' "$mac_pack/manifest.json" >"$staging/macos-images.json"
+"$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
+  --output "$mac_compressed" --pack-id fixture-github-macos-aarch64 \
+  --target-os macos --target-arch aarch64 --openshell-source-revision "$source_commit" \
+  --oci-images "$staging/macos-images.json" --compression zstd "${mac_artifacts[@]}" >/dev/null
+"$mac_validator" --pack-dir "$mac_compressed" --target-os macos --github-release >/dev/null
+pass 'macOS release proof covers the compressed artifact bytes'
+
+cp "$mac_pack/manifest.json" "$staging/mac-manifest.json"
+darwin_binding=libkrun_runtime_binding
+cp "$mac_pack/$darwin_binding" "$staging/darwin-binding.json"
+chmod u+w "$mac_pack/$darwin_binding"
+jq '.worker_sha256 = ("f" * 64)' "$staging/darwin-binding.json" >"$mac_pack/$darwin_binding"
+jq --arg name "$darwin_binding" --arg digest "$(sha256_file "$mac_pack/$darwin_binding")" \
+  --argjson size "$(wc -c <"$mac_pack/$darwin_binding")" '
+    (.artifacts[] | select(.name == $name)) |= (.sha256 = $digest | .size = $size)
+  ' "$staging/mac-manifest.json" > "$mac_pack/manifest.json"
+if "$mac_validator" --pack-dir "$mac_pack" --target-os macos >"$staging/mac-binding.log" 2>&1; then
+  fail 'macOS pack accepted a binding for different VM worker bytes'
+fi
+grep -Fq 'libkrun runtime binding differs' "$staging/mac-binding.log" ||
+  fail 'native VM binding rejection failed for an unrelated reason'
+pass 'macOS native VM binding must name the actual packaged host'
+
 missing_provenance_pack="$staging/missing-provenance"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$missing_provenance_pack" --pack-id fixture-missing-provenance-linux-x86_64 \
@@ -341,12 +453,26 @@ for pages_pack_id in pages-prior-linux-x86_64 pages-current-linux-x86_64; do
     --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
     --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
     >/dev/null
-  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
-    --pack-dir "$pages_pack" \
-    --private-key "$staging/pages-signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
-    --source "https://mitosu-cloud.github.io/mitosu-runner-os-images/runtime-packs/$pages_pack_id/" \
-    >/dev/null
+  signing=(
+    --pack-dir "$pages_pack"
+    --private-key "$staging/pages-signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem"
+    --source "https://mitosu-cloud.github.io/mitosu-runner-os-images/runtime-packs/$pages_pack_id/"
+  )
+  if [[ $pages_pack == "$current_pack" ]]; then
+    if "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${signing[@]}" \
+        --approved-manifest-sha512 "$(printf '%0128d' 0)" >"$staging/wrong-digest.log" 2>&1; then
+      fail 'protected signing accepted an unapproved manifest digest'
+    fi
+    grep -Fq 'manifest does not match the approved SHA-512 digest' "$staging/wrong-digest.log" ||
+      fail 'signing rejected the manifest for an unrelated reason'
+    [[ ! -e $pages_pack/manifest.sig && ! -e $pages_pack/manifest.ml-dsa-87.sig ]] ||
+      fail 'signing left an output for an unapproved manifest digest'
+    approved=$(openssl dgst -sha512 -r "$pages_pack/manifest.json")
+    signing+=(--approved-manifest-sha512 "${approved%% *}")
+  fi
+  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${signing[@]}" >/dev/null
 done
+pass 'protected signing uses the approved manifest bytes for both signatures'
 pages_public_key=$(tr -d '[:space:]' < "$current_pack/ed25519-public-key.hex")
 prior_release_name=runtime-pack-pages-prior-linux-x86_64
 prior_release_dir="$staging/prior-releases/$prior_release_name"
@@ -408,6 +534,12 @@ grep -Fq -- '--json isImmutable' "$workflow" ||
   fail 'runtime-pack workflow does not verify its published release is immutable'
 grep -Fq 'needs: [validate-candidate, sign-runtime-pack]' "$workflow" ||
   fail 'release publication is not ordered after validation and protected signing'
+grep -Fq 'needs: [validate-candidate, verify-darwin-runtime]' "$workflow" ||
+  fail 'protected signing does not depend on the native verification job'
+grep -Fq "inputs.target_os == 'macos' && needs.verify-darwin-runtime.result == 'success'" "$workflow" ||
+  fail 'macOS packs may reach signing without successful native verification'
+grep -Fq 'native-runtime-source/pack" --verify-darwin-signatures' "$workflow" ||
+  fail 'native verification does not check signatures on the packaged executables'
 grep -Fq -- '--draft=false' "$workflow" ||
   fail 'release is not finalized after draft byte verification'
 grep -Fq 'scripts/fetch-runtime-pack-release.py' "$workflow" ||
@@ -445,7 +577,7 @@ grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
 grep -Fq 'run-id: ${{ inputs.candidate_run_id }}' "$workflow" ||
   fail 'runtime-pack release does not download from the exact staging run'
 [[ $(grep -Fc 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093' \
-  "$workflow") -eq 2 ]] || fail 'runtime-pack release does not pin both artifact downloads'
+  "$workflow") -eq 3 ]] || fail 'runtime-pack release does not pin all artifact downloads'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 2 ]] ||
   fail 'runtime-pack validation and signing must use the dedicated ARM64 release lane'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]' "$workflow") -eq 1 ]] ||

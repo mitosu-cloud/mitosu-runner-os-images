@@ -16,6 +16,9 @@ usage: sign-runtime-pack.sh \
   --private-key ED25519-PEM \
   --source HTTPS-DIRECTORY-URL|ABSOLUTE-DIRECTORY --ml-dsa-87-private-key FILE
 
+Protected signing can supply --approved-manifest-sha512 to bind both signatures
+to the exact manifest reviewed by the independent release authority.
+
 Writes manifest.sig, manifest.ml-dsa-87.sig, ed25519-public-key.hex, and release-handoff.json without
 ever copying the private key into the runtime pack.
 EOF
@@ -24,6 +27,7 @@ EOF
 pack_dir=
 private_key=
 pq_private=
+approved_manifest_sha512=
 source_value=
 
 while (($# > 0)); do
@@ -41,6 +45,11 @@ while (($# > 0)); do
     --ml-dsa-87-private-key)
       [[ -n ${2:-} ]] || die '--ml-dsa-87-private-key requires a file'
       pq_private=$2
+      shift 2
+      ;;
+    --approved-manifest-sha512)
+      [[ ${2:-} =~ ^[a-f0-9]{128}$ ]] || die 'expected an approved SHA-512 manifest digest'
+      approved_manifest_sha512=$2
       shift 2
       ;;
     --source)
@@ -106,6 +115,14 @@ cleanup() {
   rmdir -- "$lock"
 }
 trap cleanup EXIT
+manifest="$staging/manifest.json"
+cp -P -- "$pack_dir/manifest.json" "$manifest"
+[[ -f $manifest && ! -L $manifest ]] || die 'expected a regular manifest to sign'
+if [[ -n $approved_manifest_sha512 ]]; then
+  actual_manifest_sha512=$(openssl dgst -sha512 -r "$manifest")
+  [[ ${actual_manifest_sha512%% *} == "$approved_manifest_sha512" ]] ||
+    die 'manifest does not match the approved SHA-512 digest'
+fi
 public_der="$staging/public.der"
 signature_raw="$staging/signature.raw"
 openssl pkey -in "$private_key" -pubout -outform DER -out "$public_der"
@@ -117,16 +134,16 @@ public_key_hex=$(tail -c 32 "$public_der" | od -An -v -tx1 | tr -d '[:space:]')
 
 openssl pkeyutl -sign -rawin \
   -inkey "$private_key" \
-  -in "$pack_dir/manifest.json" \
+  -in "$manifest" \
   -out "$signature_raw"
 [[ $(wc -c <"$signature_raw") -eq 64 ]] || die 'Ed25519 signature has the wrong size'
 openssl pkeyutl -verify -rawin -pubin -keyform DER \
   -inkey "$public_der" \
   -sigfile "$signature_raw" \
-  -in "$pack_dir/manifest.json" >/dev/null
+  -in "$manifest" >/dev/null
 signature_hex=$(od -An -v -tx1 "$signature_raw" | tr -d '[:space:]')
-manifest_sha256=$(sha256_file "$pack_dir/manifest.json")
-pack_id=$(jq -er '.pack_id' "$pack_dir/manifest.json")
+manifest_sha256=$(sha256_file "$manifest")
+pack_id=$(jq -er '.pack_id' "$manifest")
 
 if [[ $source_value == https://* ]]; then
   [[ $source_value == */ ]] || die 'HTTPS runtime-pack source must end with /'
@@ -163,9 +180,10 @@ validate_json_schema "$REPOSITORY_ROOT/schemas/release-handoff.schema.json" "$st
 openssl pkey -in "$pq_private" -pubout -outform DER -out "$staging/pq.der"
 cmp -s -- "$staging/pq.der" "$pq_public" ||
   die 'ML-DSA-87 signing key differs from the pinned release key'
-runtime_pack_pq_message "$pack_dir/manifest.json" >"$staging/pq.msg"
+runtime_pack_pq_message "$manifest" >"$staging/pq.msg"
 openssl pkeyutl -sign -rawin -inkey "$pq_private" -in "$staging/pq.msg" -out "$staging/manifest.ml-dsa-87.sig"
 
+cmp -s -- "$manifest" "$pack_dir/manifest.json" || die 'manifest changed during signing'
 outputs_installed=true
 install -m 0444 -- "$staging/manifest.ml-dsa-87.sig" "$pack_dir/manifest.ml-dsa-87.sig"
 install -m 0444 -- "$staging/manifest.sig" "$pack_dir/manifest.sig"

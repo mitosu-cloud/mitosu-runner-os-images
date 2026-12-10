@@ -5,6 +5,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import platform
+import plistlib
 import re
 import subprocess
 import tempfile
@@ -13,9 +15,11 @@ import tempfile
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SOURCE_COMMIT = re.compile(r"[0-9a-f]{40}")
-EMBEDDED_NAMES = {
-    "libkrun.so.zst",
-    "libkrunfw.so.5.zst",
+RUNTIME_LIBRARIES = {
+    "linux": {"libkrun.so.zst", "libkrunfw.so.5.zst"},
+    "macos": {"libkrun.dylib.zst", "libkrunfw.5.dylib.zst"},
+}
+GUEST_COMPONENTS = {
     "openshell-sandbox.zst",
     "openshell-supervisor.zst",
     "openshell-vm-init.zst",
@@ -24,6 +28,12 @@ EMBEDDED_NAMES = {
 MAX_DRIVER_BYTES = 512 * 1024**2
 MAX_PROVENANCE_BYTES = 1024**2
 MAX_EMBEDDED_BYTES = 256 * 1024**2
+ARM64_MACHO = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+DEVELOPER_ID_REQUIREMENT = (
+    "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+    'and certificate leaf[subject.OU] = "AA56999Y73"'
+)
 
 
 def fail(message):
@@ -149,16 +159,114 @@ def embedded_blob(driver, entry):
     return expanded
 
 
+def target(manifest):
+    os_name, architecture = manifest["target_os"], manifest["target_arch"]
+    require(
+        (os_name == "linux" and architecture in {"aarch64", "x86_64"})
+        or (os_name == "macos" and architecture == "aarch64"),
+        "unsupported production VM driver target",
+    )
+    return os_name
+
+
+def verify_darwin_executable(binary, name):
+    require(binary.startswith(ARM64_MACHO), f"{name} must be a thin ARM64 Mach-O")
+    with tempfile.NamedTemporaryFile(prefix="mitosu-native-runtime-") as signed:
+        signed.write(binary)
+        signed.flush()
+        signature = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "-R", "=" + DEVELOPER_ID_REQUIREMENT, signed.name],
+            capture_output=True, timeout=20,
+        )
+        require(signature.returncode == 0, f"{name} must have a valid Tlaloc Developer ID signature")
+        entitlements = subprocess.run(
+            ["/usr/bin/codesign", "--display", "--entitlements", "-", signed.name],
+            capture_output=True, timeout=20,
+        )
+        try:
+            values = plistlib.loads(entitlements.stdout) if entitlements.returncode == 0 else {}
+        except (ValueError, TypeError, plistlib.InvalidFileException):
+            values = {}
+        require(
+            isinstance(values, dict) and values.get("com.apple.security.hypervisor") is True,
+            f"{name} must be signed with the Hypervisor entitlement",
+        )
+
+
+def binding(pack, manifest, name):
+    entry = artifact(manifest, name)
+    require(entry["executable"] is False, f"{name} must be data")
+    try:
+        value = json.loads(expand_artifact(pack, entry, 16 * 1024), object_pairs_hook=unique_object)
+    except ValueError:
+        fail(f"{name} is not valid JSON")
+    require(isinstance(value, dict), f"{name} is not an object")
+    return value
+
+
+def verify_darwin_mode_a(pack, manifest, host_item):
+    libraries = [artifact(manifest, name) for name in ("libkrun", "libkrunfw")]
+    for library in libraries:
+        require(
+            expand_artifact(pack, library, MAX_EMBEDDED_BYTES).startswith(ARM64_MACHO),
+            f"{library['name']} must be a thin ARM64 Mach-O library",
+        )
+    scoped_sync = binding(pack, manifest, "libkrun_runtime_binding")
+    require(
+        scoped_sync.get("scoped_sync_abi") == 1
+        and scoped_sync.get("stage_isolation_abi") == 1
+        and scoped_sync.get("dirty_object_limit_per_writable_device") == 128
+        and scoped_sync.get("worker_sha256") == host_item["sha256"]
+        and scoped_sync.get("library_sha256") == libraries[0]["sha256"],
+        "libkrun runtime binding differs from the packaged VM host and library",
+    )
+    for entry in manifest["oci_images"]:
+        attestation = entry.get("attestation")
+        if attestation is None or attestation["guest_target"] != "linux_aarch64":
+            continue
+        name = f"runner_rootfs_{attestation['image_id']}_aarch64"
+        rootfs = artifact(manifest, name)
+        value = binding(pack, manifest, name + "_binding")
+        expected = {
+            "schema_version": 1,
+            "guest_arch": "aarch64",
+            "image_reference": entry["reference"],
+            "rootfs_sha256": rootfs["sha256"],
+            **{key: attestation[key] for key in ("marker_sha256", "tool_uid", "tool_gid")},
+        }
+        require(
+            all(type(value.get(key)) is type(item) and value.get(key) == item for key, item in expected.items()),
+            f"{name} binding differs from the attested workload and packaged rootfs",
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
+    parser.add_argument("--verify-darwin-signatures", action="store_true")
     args = parser.parse_args()
     manifest = json.loads((args.pack / "manifest.json").read_text())
+    os_name = target(manifest)
+    if args.verify_darwin_signatures:
+        require(
+            os_name == "macos" and platform.system() == "Darwin" and platform.machine() == "arm64",
+            "native verification requires an Apple Silicon macOS verifier and pack",
+        )
     driver_item = artifact(manifest, "openshell_driver_vm")
     provenance_item = artifact(manifest, "openshell_driver_vm_provenance")
     require(driver_item["executable"] is True, "OpenShell VM driver must be executable")
     require(provenance_item["executable"] is False, "driver provenance must not be executable")
     driver = expand_artifact(args.pack, driver_item, MAX_DRIVER_BYTES)
+    if os_name == "macos":
+        require(driver.startswith(ARM64_MACHO), "macOS OpenShell driver must be a thin ARM64 Mach-O")
+        host_item = artifact(manifest, "runner_vm_host")
+        require(host_item["executable"] is True, "libkrun VM host must be executable")
+        host = expand_artifact(args.pack, host_item, MAX_DRIVER_BYTES)
+        require(host.startswith(ARM64_MACHO), "macOS libkrun VM host must be a thin ARM64 Mach-O")
+        verify_darwin_mode_a(args.pack, manifest, host_item)
+        if args.verify_darwin_signatures:
+            verify_darwin_executable(host, "libkrun VM host")
+            verify_darwin_executable(driver, "OpenShell VM driver")
     provenance_bytes = expand_artifact(args.pack, provenance_item, MAX_PROVENANCE_BYTES)
     try:
         provenance = json.loads(provenance_bytes, object_pairs_hook=unique_object)
@@ -196,7 +304,10 @@ def main():
     require(isinstance(entries, list), "embedded runtime artifact inventory is missing")
     by_name = {entry.get("name"): entry for entry in entries if isinstance(entry, dict)}
     require(len(by_name) == len(entries), "embedded runtime artifact names are missing or duplicated")
-    require(set(by_name) == EMBEDDED_NAMES, "embedded runtime artifact inventory is incomplete")
+    require(
+        set(by_name) == GUEST_COMPONENTS | RUNTIME_LIBRARIES[os_name],
+        "embedded runtime artifact inventory does not match the pack platform",
+    )
 
     expanded = {name: embedded_blob(driver, entry) for name, entry in by_name.items()}
     for name, binary_name in [

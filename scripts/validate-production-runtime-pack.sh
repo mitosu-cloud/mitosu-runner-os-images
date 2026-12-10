@@ -9,11 +9,17 @@ source "$SCRIPT_DIR/lib/common.sh"
 
 pack_dir=
 github_release=false
+target_os=linux
 while (($# > 0)); do
   case "$1" in
     --github-release)
       github_release=true
       shift
+      ;;
+    --target-os)
+      (($# >= 2)) || die '--target-os requires a value'
+      target_os=$2
+      shift 2
       ;;
     --pack-dir)
       (($# >= 2)) || die '--pack-dir requires a value'
@@ -21,7 +27,7 @@ while (($# > 0)); do
       shift 2
       ;;
     -h | --help)
-      printf 'usage: validate-production-runtime-pack.sh --pack-dir DIRECTORY [--github-release]\n'
+      printf 'usage: validate-production-runtime-pack.sh --pack-dir DIRECTORY [--target-os linux|macos] [--github-release]\n'
       exit 0
       ;;
     *) die "unknown argument: $1" ;;
@@ -34,6 +40,10 @@ pack_dir=$(realpath -e -- "$pack_dir")
 manifest="$pack_dir/manifest.json"
 require_command python3
 require_command zstd
+
+case "$target_os" in linux|macos) ;; *) die 'unsupported production target OS' ;; esac
+[[ $(jq -er '.target_os' "$manifest") == "$target_os" ]] ||
+  die 'candidate platform differs from the requested release target'
 
 [[ $(jq -er '.schema_version' "$manifest") =~ ^[23]$ ]] ||
   die 'production OpenShell runtime packs must use schema version 2 or 3'

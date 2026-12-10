@@ -34,6 +34,11 @@ export APPROVAL_B64 APPROVAL_PIN_B64 PACK_PIN_B64
 "$tool" verify "${args[@]}"
 printf 'ok - accepted independent ML-DSA-87 approval\n'
 
+approved=$(openssl dgst -sha512 -r "$staging/manifest.json")
+[[ $("$tool" verify "${args[@]}" --print-manifest-sha512) == "${approved%% *}" ]] ||
+  die 'approval did not return the actual verified manifest digest'
+printf 'ok - approval reports the verified manifest SHA-512\n'
+
 reject() {
   local name=$1
   shift
