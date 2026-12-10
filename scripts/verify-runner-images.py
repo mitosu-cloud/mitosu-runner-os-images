@@ -19,6 +19,9 @@ RUNNER_PATH = "/usr/local/bin/mitosurunner"
 MARKER = "/usr/share/mitosu/image.json"
 DIGEST = r"sha256:[a-f0-9]{64}"
 MAX_ROOTFS_BYTES = 32 * 1024**3
+MAX_VM_BINDING_BYTES = 16 * 1024
+MAX_VM_BINDING_TRANSPORT_BYTES = 64 * 1024
+GITHUB_ASSET_LIMIT = 2 * 1024**3
 MAC_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
 
 
@@ -154,30 +157,30 @@ def hash_stream(stream, size, *, sparse=None, keep_bytes=False):
 
 
 @contextmanager
-def verified_rootfs(directory, artifact):
+def verified_artifact(directory, artifact, max_size, max_transport_size=GITHUB_ASSET_LIMIT - 1):
     size = artifact["size"]
-    require(artifact["executable"] is False and type(size) is int and 0 < size <= MAX_ROOTFS_BYTES,
-            "invalid rootfs artifact size or mode")
+    require(artifact["executable"] is False and type(size) is int and 0 < size <= max_size,
+            "invalid guest artifact size or mode")
     transport = artifact.get("transport")
     if transport is None:
         source = artifact_path(directory, artifact["path"])
         with source.open("rb") as stream:
             actual, _ = hash_stream(stream, size)
-        require(actual == artifact["sha256"], "rootfs SHA-256 mismatch")
+        require(actual == artifact["sha256"], "guest artifact SHA-256 mismatch")
         yield source
         return
 
     compressed_size = transport["size"]
     require(transport["compression"] == "zstd" and type(compressed_size) is int
-            and 0 < compressed_size < 2 * 1024**3, "invalid rootfs transport")
+            and 0 < compressed_size <= max_transport_size, "invalid guest artifact transport")
     source = artifact_path(directory, transport["path"])
     with source.open("rb") as stream:
         compressed_hash, _ = hash_stream(stream, compressed_size)
-    require(compressed_hash == transport["sha256"], "compressed rootfs SHA-256 mismatch")
+    require(compressed_hash == transport["sha256"], "compressed guest artifact SHA-256 mismatch")
     frames = subprocess.run(["zstd", "--list", "--quiet", source],
                             capture_output=True, text=True, check=True, timeout=60).stdout.splitlines()
     require(len(frames) == 2 and frames[1].split()[:2] == ["1", "0"],
-            "rootfs must contain exactly one zstd frame without skippable frames")
+            "guest artifact must contain exactly one zstd frame without skippable frames")
     with tempfile.TemporaryDirectory(prefix="mitosu-rootfs-") as scratch:
         expanded = Path(scratch) / "guest.ext4"
         with expanded.open("xb") as disk, subprocess.Popen(
@@ -185,11 +188,11 @@ def verified_rootfs(directory, artifact):
                 stdout=subprocess.PIPE) as process:
             try:
                 actual, _ = hash_stream(process.stdout, size, sparse=disk)
-                require(process.wait(timeout=60) == 0, "rootfs transport decompression failed")
+                require(process.wait(timeout=60) == 0, "guest artifact transport decompression failed")
             finally:
                 if process.poll() is None:
                     process.kill()
-        require(actual == artifact["sha256"], "rootfs SHA-256 mismatch")
+        require(actual == artifact["sha256"], "guest artifact SHA-256 mismatch")
         yield expanded
 
 
@@ -218,25 +221,60 @@ def read_guest_file(rootfs, path, limit, keep_bytes=False):
                 process.kill()
 
 
+def unique_json_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate field in VM rootfs binding")
+    return fields
+
+
+def verify_vm_binding(directory, artifact, entry, rootfs):
+    attestation = entry["attestation"]
+    expected = {
+        "schema_version": 1,
+        "image_reference": entry["reference"],
+        "guest_arch": "aarch64",
+        "marker_sha256": attestation["marker_sha256"],
+        "rootfs_sha256": rootfs["sha256"],
+        "tool_uid": attestation["tool_uid"],
+        "tool_gid": attestation["tool_gid"],
+    }
+    with verified_artifact(directory, artifact, MAX_VM_BINDING_BYTES,
+                           MAX_VM_BINDING_TRANSPORT_BYTES) as path:
+        binding = json.loads(path.read_bytes(), object_pairs_hook=unique_json_fields)
+    require(isinstance(binding, dict) and binding.keys() == expected.keys()
+            and all(type(binding[key]) is type(value) and binding[key] == value
+                    for key, value in expected.items()),
+            "VM rootfs binding does not match the packaged disk and attested image")
+
+
 def verify_macos_rootfs(directory, lock):
     manifest = json.loads((directory / "manifest.json").read_bytes())
     require((manifest["target_os"], manifest["target_arch"]) == ("macos", "aarch64"),
             "rootfs qualification requires a macOS ARM64 runtime pack")
-    records = [entry["attestation"] for entry in manifest["oci_images"]
-               if entry.get("attestation") is not None]
-    ids = {record["image_id"] for record in records}
-    require(MAC_WORKLOADS <= ids and len(ids) == len(records),
+    workloads = [entry for entry in manifest["oci_images"]
+                 if entry.get("attestation") is not None]
+    ids = {entry["attestation"]["image_id"] for entry in workloads}
+    require(MAC_WORKLOADS <= ids and len(ids) == len(workloads),
             "macOS rootfs requires distinct attested Node and Python workloads")
-    for record in records:
+    artifacts = manifest["artifacts"]
+
+    def required_artifact(name):
+        matches = [artifact for artifact in artifacts if artifact["name"] == name]
+        require(len(matches) == 1, f"expected exactly one guest artifact: {name}")
+        return matches[0]
+
+    for entry in workloads:
+        record = entry["attestation"]
         name = f"runner_rootfs_{record['image_id']}_aarch64"
-        rootfs = [item for item in manifest["artifacts"] if item["name"] == name]
-        require(len(rootfs) == 1, f"expected exactly one guest rootfs: {name}")
-        with verified_rootfs(directory, rootfs[0]) as disk:
+        rootfs = required_artifact(name)
+        binding = required_artifact(name + "_binding")
+        verify_vm_binding(directory, binding, entry, rootfs)
+        with verified_artifact(directory, rootfs, MAX_ROOTFS_BYTES) as disk:
             def reader(path, limit, keep_bytes=False):
-                return read_guest_file(disk, path, limit, keep_bytes)
+                return read_guest_file(disk, path, limit, keep_bytes=keep_bytes)
 
             verify_workload_files(reader, "arm64", record, lock)
-        print("Verified packaged runner and image marker in", name)
+        print("Verified packaged runner, image marker, and rootfs binding in", name)
 
 
 def verify_pack(directory):

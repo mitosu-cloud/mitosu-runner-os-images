@@ -389,7 +389,7 @@ fi
 rm -- "$pack/extra.txt"
 pass 'candidate verifier rejects undeclared pack files'
 
-tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
 "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" \
   "$staging/candidate.tar.gz" "$staging/extracted"
 "$qualified/scripts/validate-production-runtime-pack.sh" \
@@ -402,7 +402,7 @@ mkdir -p "$staging/unsafe/pack"
 chmod 0700 "$staging/unsafe" "$staging/unsafe/pack"
 cp -- "$pack/manifest.json" "$staging/unsafe/pack/manifest.json"
 ln -s /etc/passwd "$staging/unsafe/pack/escape"
-tar -C "$staging/unsafe" -czf "$staging/unsafe.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging/unsafe" -czf "$staging/unsafe.tar.gz" pack
 if "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" \
     "$staging/unsafe.tar.gz" "$staging/unsafe-extracted" \
     >"$staging/unsafe.stdout" 2>"$staging/unsafe.stderr"; then
@@ -479,7 +479,7 @@ prior_release_dir="$staging/prior-releases/$prior_release_name"
 prior_archive_root="$staging/prior-archive-root"
 mkdir -p "$prior_release_dir" "$prior_archive_root"
 cp -a -- "$prior_pack" "$prior_archive_root/pack"
-tar -C "$prior_archive_root" -czf "$prior_release_dir/$prior_release_name.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$prior_archive_root" -czf "$prior_release_dir/$prior_release_name.tar.gz" pack
 printf '%s  %s\n' \
   "$(sha256_file "$prior_release_dir/$prior_release_name.tar.gz")" \
   "$prior_release_name.tar.gz" > "$prior_release_dir/SHA256SUMS"

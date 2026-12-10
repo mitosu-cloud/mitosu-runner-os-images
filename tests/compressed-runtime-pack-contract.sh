@@ -59,7 +59,7 @@ PY
   printf 'ok - compressed verifier rejects %s\n' "$variant"
 done
 
-tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
 "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" "$staging/candidate.tar.gz" "$staging/extracted"
 "$REPOSITORY_ROOT/scripts/verify-runtime-pack-candidate.sh" --pack-dir "$staging/extracted/pack" >/dev/null
 export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der"

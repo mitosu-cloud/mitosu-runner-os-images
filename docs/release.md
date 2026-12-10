@@ -175,9 +175,12 @@ The unsigned candidate is a tar archive whose only top-level directory is
 `pack/`. It can be produced from an assembled pack with:
 
 ```sh
-tar -C /path/to/parent -czf candidate.tar.gz pack
+COPYFILE_DISABLE=1 tar -C /path/to/parent -czf candidate.tar.gz pack
 sha256sum candidate.tar.gz
 ```
+
+On macOS, the environment setting keeps AppleDouble metadata entries out
+of the candidate while preserving the packaged bytes.
 
 Upload that archive to a **draft** release and pass its API asset URL to
 `.github/workflows/stage-runtime-pack-candidate.yml`,
@@ -205,6 +208,13 @@ traversal, links, special files, undeclared files, size or mode mismatches,
 mutable or local OCI references, missing `openshell_driver_vm`, missing
 OpenShell control images, and missing attested `ubuntu-26.04-node` or
 `ubuntu-26.04-python` images for the selected guest architecture.
+
+The macOS ARM64 native verifier checks both the Node and Python ext4 images
+and their matching binding artifacts. Each binding must name the exact OCI
+image, guest architecture, marker digest, expanded rootfs digest and tool UID
+and GID used by the daemon. A candidate with a missing or mismatched binding
+stops before protected signing. Supply the binding as
+`runner_rootfs_<image-id>_aarch64_binding` alongside the corresponding disk.
 
 The protected job checks SHA-256 and SHA-512 of the staged candidate archive.
 It verifies an independent ML-DSA-87 approval over those digests, the exact

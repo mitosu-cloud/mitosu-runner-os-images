@@ -107,26 +107,47 @@ class MacGuestRootfs(unittest.TestCase):
                 "runner_source_digest", "toolchains", "capabilities")}
             claim.update(tool_uid=1000, tool_gid=1000, guest_target="linux_aarch64",
                          marker_sha256=hashlib.sha256(approved).hexdigest())
-            record = {"attestation": claim}
+            reference = "ghcr.io/mitosu-cloud/runner-os@sha256:" + (
+                "1" if image_id.endswith("-node") else "2") * 64
+            record = {"reference": reference, "attestation": claim}
             name = f"runner_rootfs_{image_id}_aarch64"
             disk = self.directory / f"{name}.ext4"
             disk.unlink(missing_ok=True)
             subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", files, disk, "16M"],
                            capture_output=True, check=True)
-        data = disk.read_bytes()
-        artifact = {"name": name, "path": disk.name, "size": len(data),
+        artifact = self.write_artifact(name, disk.read_bytes(), compressed)
+        disk.unlink()
+        binding = {
+            "schema_version": 1,
+            "image_reference": reference,
+            "guest_arch": "aarch64",
+            "marker_sha256": claim["marker_sha256"],
+            "rootfs_sha256": artifact["sha256"],
+            "tool_uid": claim["tool_uid"],
+            "tool_gid": claim["tool_gid"],
+        }
+        self.write_artifact(name + "_binding", json.dumps(binding).encode(), compressed)
+        self.manifest["oci_images"] = [item for item in self.manifest["oci_images"]
+                                       if item["attestation"]["image_id"] != image_id] + [record]
+        return artifact
+
+    def write_artifact(self, name, data, compressed):
+        artifact = {"name": name, "path": name, "size": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(), "executable": False}
         if compressed:
-            encoded = subprocess.check_output(["zstd", "--quiet", "--stdout", disk])
-            artifact["transport"] = {"compression": "zstd", "path": disk.name + ".zst",
+            encoded = subprocess.run(["zstd", "--quiet", "--stdout"],
+                                     input=data, stdout=subprocess.PIPE, check=True).stdout
+            artifact["transport"] = {"compression": "zstd", "path": name + ".zst",
                                      "size": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest()}
             (self.pack / artifact["transport"]["path"]).write_bytes(encoded)
         else:
-            disk.replace(self.pack / disk.name)
-        self.manifest["oci_images"] = [item for item in self.manifest["oci_images"]
-                                       if item["attestation"]["image_id"] != image_id] + [record]
-        self.manifest["artifacts"] = [item for item in self.manifest["artifacts"] if item["name"] != name] + [artifact]
+            (self.pack / artifact["path"]).write_bytes(data)
+        self.manifest["artifacts"] = [item for item in self.manifest["artifacts"]
+                                      if item["name"] != name] + [artifact]
         return artifact
+
+    def artifact(self, name):
+        return next(item for item in self.manifest["artifacts"] if item["name"] == name)
 
     def verify(self):
         (self.pack / "manifest.json").write_text(json.dumps(self.manifest))
@@ -154,16 +175,62 @@ class MacGuestRootfs(unittest.TestCase):
                     self.verify()
 
     def test_zstd_frames_are_pinned_and_bounded(self):
-        artifact = self.manifest["artifacts"][1]
+        artifact = self.artifact("runner_rootfs_ubuntu-26.04-python_aarch64")
         source = self.pack / artifact["transport"]["path"]
         source.write_bytes(source.read_bytes() * 2)
         with self.assertRaisesRegex(ValueError, "exceeds its declared size"):
             self.verify()
         artifact["transport"]["size"] = source.stat().st_size
-        with self.assertRaisesRegex(ValueError, "compressed rootfs SHA-256 mismatch"):
+        with self.assertRaisesRegex(ValueError, "compressed guest artifact SHA-256 mismatch"):
             self.verify()
         artifact["transport"]["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
         with self.assertRaisesRegex(ValueError, "exactly one zstd frame"):
+            self.verify()
+
+    def test_binding_is_required_and_unique(self):
+        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        original = self.artifact(name)
+        self.manifest["artifacts"].remove(original)
+        with self.assertRaisesRegex(ValueError, "exactly one guest artifact"):
+            self.verify()
+        self.manifest["artifacts"].extend([original, original])
+        with self.assertRaisesRegex(ValueError, "exactly one guest artifact"):
+            self.verify()
+
+    def test_rehashed_binding_must_match_the_root_and_oci_identity(self):
+        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        original = json.loads((self.pack / name).read_bytes())
+        for key, replacement in [
+            ("schema_version", True),
+            ("rootfs_sha256", "f" * 64),
+            ("image_reference", "ghcr.io/mitosu-cloud/runner-os@sha256:" + "f" * 64),
+            ("guest_arch", "x86_64"),
+            ("marker_sha256", "f" * 64),
+            ("tool_uid", 1001),
+            ("tool_gid", 1001),
+            ("unexpected", 0),
+        ]:
+            with self.subTest(key=key):
+                changed = dict(original, **{key: replacement})
+                self.write_artifact(name, json.dumps(changed).encode(), compressed=True)
+                with self.assertRaisesRegex(ValueError, "binding does not match"):
+                    self.verify()
+
+    def test_binding_snapshot_rejects_duplicate_fields_and_oversized_data(self):
+        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        original = (self.pack / name).read_bytes()
+        duplicate = b'{"schema_version": 1, ' + original[1:]
+        self.write_artifact(name, duplicate, compressed=False)
+        with self.assertRaisesRegex(ValueError, "duplicate field in VM rootfs binding"):
+            self.verify()
+        self.write_artifact(name, original + b" " * images.MAX_VM_BINDING_BYTES, compressed=True)
+        with self.assertRaisesRegex(ValueError, "invalid guest artifact size"):
+            self.verify()
+
+    def test_binding_transport_has_a_small_independent_size_limit(self):
+        name = "runner_rootfs_ubuntu-26.04-python_aarch64_binding"
+        self.artifact(name)["transport"]["size"] = images.MAX_VM_BINDING_TRANSPORT_BYTES + 1
+        with self.assertRaisesRegex(ValueError, "invalid guest artifact transport"):
             self.verify()
 
     def test_both_required_workloads_must_be_present(self):
