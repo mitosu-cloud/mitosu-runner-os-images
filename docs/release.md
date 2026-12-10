@@ -245,6 +245,19 @@ draft is retained for inspection and is not silently overwritten. A public
 verification failure leaves the immutable release and failed workflow as
 evidence; it does not claim successful installation qualification.
 
+### Qualify the shared model workload
+
+For the Mac and Linux model matrix, assemble the macOS runtime pack with the
+published multi-platform workload index as the OCI reference. The index
+contains both the ARM64 and x86-64 images. The matrix obtains this exact
+reference from the dual-signed manifest. Its Linux preflight compares the
+local image's marker with the signed ARM64 workload claims and compares its
+runner executable with the x86-64 binary in the runner lock.
+
+Use `scripts/verify-runtime-pack.sh --include-manifest` when a caller needs
+those authenticated workload claims. The receipt includes the manifest
+snapshot used for both signature checks.
+
 ### Approve the exact runtime-pack candidate
 
 Provision the approval authority's public DER as unwrapped base64 in the

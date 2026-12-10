@@ -97,6 +97,12 @@ cp -a -- "$pack" "$unsafe_pack"
 validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$pack/manifest.json"
 validate_json_schema "$REPOSITORY_ROOT/schemas/release-handoff.schema.json" "$pack/release-handoff.json"
 verification=$("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack")
+authenticated=$("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack" --include-manifest)
+jq -e --slurpfile candidate "$pack/manifest.json" '.manifest == $candidate[0]' <<<"$authenticated" >/dev/null ||
+  fail "verification receipt did not return the authenticated manifest"
+jq -e 'has("manifest") | not' <<<"$verification" >/dev/null ||
+  fail "default verification unexpectedly included the manifest"
+
 [[ $(jq -r '.status' <<<"$verification") == verified ]] || fail 'signed pack did not verify'
 [[ $(jq -r '.manifest_sha256' <<<"$verification") == "$(sha256_file "$pack/manifest.json")" ]] ||
   fail 'verification returned the wrong manifest digest'

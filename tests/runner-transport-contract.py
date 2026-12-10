@@ -145,8 +145,13 @@ class LocalWorkload(unittest.TestCase):
         self.source = self.lock["repository"] + "@" + self.lock["index_digest"]
         self.image_id = "ubuntu-26.04-node"
         self.reference = "registry.example/workload@sha256:" + "a" * 64
-        self.marker = dict(image_id=self.image_id, architecture="amd64",
-                           runner_source_digest=self.source, runner_transport=images.PROFILE)
+        self.marker = json.loads((ROOT / "tests/common/image-marker.valid.json").read_bytes())
+        self.marker.update(image_id=self.image_id, runner_source_digest=self.source)
+        attestation = {key: self.marker[key] for key in (
+            "image_id", "profile_revision", "runner_protocol", "runner_transport",
+            "runner_source_digest", "toolchains", "capabilities")}
+        attestation.update(guest_target="linux_aarch64", tool_uid=1000, tool_gid=1000)
+        self.workload = dict(reference=self.reference, attestation=attestation)
         self.binary_hash = self.lock["binary_sha256"]["amd64"]
 
     def verify(self):
@@ -155,24 +160,39 @@ class LocalWorkload(unittest.TestCase):
         with patch.object(images, "docker", return_value=labels), \
                 patch.object(images, "stopped_container", return_value=contextlib.nullcontext("container")) as stopped, \
                 patch.object(images, "read_file", side_effect=files):
-            images.verify_local_amd64(self.reference, self.image_id, self.source, self.lock)
+            images.verify_local_amd64(self.reference, self.workload, self.lock)
             stopped.assert_called_once_with(self.reference, "amd64")
 
     def test_locked_native_runner_is_accepted(self):
         self.verify()
+
+    def test_other_workload_digest_is_rejected_before_docker(self):
+        replacement = self.reference[:-1] + "b"
+        with patch.object(images, "docker") as docker:
+            with self.assertRaisesRegex(ValueError, "exact reference"):
+                images.verify_local_amd64(replacement, self.workload, self.lock)
+            docker.assert_not_called()
 
     def test_matching_labels_do_not_prove_runner_bytes(self):
         self.binary_hash = self.lock["binary_sha256"]["arm64"]
         with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
             self.verify()
 
-    def test_marker_with_other_profile_is_rejected(self):
-        self.marker["image_id"] = "ubuntu-26.04-python"
-        with self.assertRaisesRegex(ValueError, "marker differs"):
+    def test_marker_must_match_the_signed_profile(self):
+        for field, value in (("image_id", "ubuntu-26.04-python"), ("profile_revision", 99),
+                             ("runner_protocol", "earlier"), ("toolchains", {}), ("architecture", "arm64"),
+                             ("tool_user", {"uid": 1001, "gid": 1000}), ("capabilities", ["other"])):
+            with self.subTest(field=field), patch.dict(self.marker, {field: value}):
+                with self.assertRaisesRegex(ValueError, "marker.*differ"):
+                    self.verify()
+
+    def test_requires_the_signed_arm64_counterpart(self):
+        self.workload["attestation"]["guest_target"] = "linux_x86_64"
+        with self.assertRaisesRegex(ValueError, "pack's Linux ARM64 workload"):
             self.verify()
 
     def test_runner_source_must_match_the_qualified_lock(self):
-        self.source += "0"
+        self.workload["attestation"]["runner_source_digest"] += "0"
         with self.assertRaisesRegex(ValueError, "unqualified workload runner"):
             self.verify()
 

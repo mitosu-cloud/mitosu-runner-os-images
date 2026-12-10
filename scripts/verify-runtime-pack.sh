@@ -11,16 +11,18 @@ source "$SCRIPT_DIR/lib/runtime-pack-pq.sh"
 
 usage() {
   cat <<'EOF'
-usage: verify-runtime-pack.sh --pack-dir DIRECTORY [--public-key LOWERCASE-HEX] [--ml-dsa-87-public-key DER-FILE]
+usage: verify-runtime-pack.sh --pack-dir DIRECTORY [--public-key LOWERCASE-HEX] [--ml-dsa-87-public-key DER-FILE] [--include-manifest]
 
 Supply the approved ML-DSA-87 DER key with the option or MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY.
 The Ed25519 pin defaults to MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX or the reviewed release key.
+Use --include-manifest to include the authenticated manifest in the verification receipt.
 EOF
 }
 
 pack_dir=
 public_key_hex=${MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX:-}
 pq_public=${MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY:-}
+include_manifest=false
 
 while (($# > 0)); do
   case "$1" in
@@ -38,6 +40,10 @@ while (($# > 0)); do
       [[ -n ${2:-} ]] || die '--public-key requires a value'
       public_key_hex=$2
       shift 2
+      ;;
+    --include-manifest)
+      include_manifest=true
+      shift
       ;;
     -h | --help)
       usage
@@ -159,9 +165,11 @@ jq -S -n \
   --arg pack_id "$pack_id" \
   --arg manifest_sha256 "$manifest_sha256" \
   --arg public_key_hex "$public_key_hex" \
+  --argjson include_manifest "$include_manifest" \
+  --slurpfile authenticated_manifest "$manifest" \
   '{
     status: "verified",
     pack_id: $pack_id,
     manifest_sha256: $manifest_sha256,
     public_key_hex: $public_key_hex
-  }'
+  } + (if $include_manifest then {manifest: $authenticated_manifest[0]} else {} end)'
