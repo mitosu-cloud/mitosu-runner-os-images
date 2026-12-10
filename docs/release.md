@@ -248,11 +248,20 @@ evidence; it does not claim successful installation qualification.
 ### Qualify the shared model workload
 
 For the Mac and Linux model matrix, assemble the macOS runtime pack with the
-published multi-platform workload index as the OCI reference. The index
-contains both the ARM64 and x86-64 images. The matrix obtains this exact
-reference from the dual-signed manifest. Its Linux preflight compares the
-local image's marker with the signed ARM64 workload claims and compares its
-runner executable with the x86-64 binary in the runner lock.
+published multi-platform workload index as the OCI reference. Before
+signing a macOS runtime pack, the protected job requires one distinct
+Linux ARM64 image and one Linux x86-64 image in each workload index. It
+reads both platform images by the approved index digest. The ARM64 marker
+must match the approved manifest hash. The x86-64 marker must match the
+approved workload profile and the ARM64 image's source revision and lock
+digest. Both runner binaries must match their platform's transport lock.
+The job inspects stopped containers. Linux runtime packs continue to
+verify their selected platform.
+
+The cloud model matrix obtains this exact index reference from the
+dual-signed manifest. Its Linux preflight compares the local image's
+marker with the signed ARM64 workload claims and compares its runner
+executable with the x86-64 binary in the runner lock.
 
 Use `scripts/verify-runtime-pack.sh --include-manifest` when a caller needs
 those authenticated workload claims. The receipt includes the manifest

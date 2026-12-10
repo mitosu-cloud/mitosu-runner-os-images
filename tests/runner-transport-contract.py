@@ -197,6 +197,122 @@ class LocalWorkload(unittest.TestCase):
             self.verify()
 
 
+class ReleaseWorkloadPlatforms(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="release-workload-test-")
+        self.addCleanup(temporary.cleanup)
+        self.pack = Path(temporary.name)
+        self.lock = images.load_runner_lock()
+        self.reference = "ghcr.io/mitosu-cloud/runner-os@sha256:" + "a" * 64
+        marker = json.loads((ROOT / "tests/common/image-marker.valid.json").read_bytes())
+        marker.update(image_id="ubuntu-26.04-node",
+                      runner_source_digest=self.lock["repository"] + "@" + self.lock["index_digest"])
+        self.markers = {arch: dict(marker, architecture=arch) for arch in ("arm64", "amd64")}
+        self.hashes = self.lock["binary_sha256"].copy()
+        claim = {field: marker[field] for field in (
+            "image_id", "profile_revision", "runner_protocol", "runner_transport",
+            "runner_source_digest", "toolchains", "capabilities",
+        )}
+        claim.update(guest_target="linux_aarch64", tool_uid=1000, tool_gid=1000,
+                     marker_sha256=self.marker_file("arm64")[0])
+        self.manifest = dict(target_os="macos", target_arch="aarch64",
+                             oci_images=[dict(reference=self.reference, attestation=claim)])
+        self.index = {
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"platform": {"os": "linux", "architecture": arch},
+                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                 "digest": "sha256:" + value * 64}
+                for arch, value in (("arm64", "b"), ("amd64", "c"))
+            ],
+        }
+        self.commands = []
+        self.platforms = []
+
+    def marker_file(self, arch):
+        raw = json.dumps(self.markers[arch]).encode()
+        return hashlib.sha256(raw).hexdigest(), raw
+
+    def verify(self):
+        (self.pack / "manifest.json").write_text(json.dumps(self.manifest))
+
+        def docker(*args):
+            self.commands.append(args)
+            self.assertEqual(args[-1], self.reference)
+            if args[:2] == ("manifest", "inspect"):
+                return json.dumps(self.index)
+            self.assertEqual(args[:2], ("pull", "--platform"))
+
+        def stopped(reference, arch):
+            self.assertEqual(reference, self.reference)
+            self.platforms.append(arch)
+            return contextlib.nullcontext(arch)
+
+        def read(arch, path, limit, keep_bytes=False):
+            if path == images.MARKER:
+                self.assertTrue(keep_bytes)
+                return self.marker_file(arch)
+            self.assertEqual(path, images.RUNNER_PATH)
+            return self.hashes[arch], b""
+
+        with patch.object(images, "docker", side_effect=docker), \
+                patch.object(images, "stopped_container", side_effect=stopped), \
+                patch.object(images, "read_file", side_effect=read), \
+                contextlib.redirect_stdout(io.StringIO()):
+            images.verify_pack(self.pack)
+
+    def test_macos_release_verifies_both_platforms_from_the_same_index(self):
+        self.verify()
+        self.assertEqual(self.platforms, ["arm64", "amd64"])
+        self.assertEqual(self.commands, [
+            ("manifest", "inspect", self.reference),
+            ("pull", "--platform", "linux/arm64", self.reference),
+            ("pull", "--platform", "linux/amd64", self.reference),
+        ])
+
+    def test_linux_pack_verifies_its_own_platform(self):
+        self.manifest["target_os"] = "linux"
+        self.verify()
+        self.assertEqual(self.platforms, ["arm64"])
+        self.assertEqual(self.commands, [("pull", "--platform", "linux/arm64", self.reference)])
+
+    def test_absent_or_ambiguous_x86_64_is_rejected_before_any_pull(self):
+        arm, amd = self.index["manifests"]
+        for manifests in ([arm], [arm, amd, amd]):
+            with self.subTest(manifests=manifests):
+                self.index["manifests"] = manifests
+                with self.assertRaisesRegex(ValueError, "exactly one linux/amd64"):
+                    self.verify()
+                self.assertFalse(self.platforms)
+                self.assertEqual(self.commands[-1], ("manifest", "inspect", self.reference))
+
+    def test_release_rejects_a_single_image_or_aliased_platform_manifests(self):
+        self.index["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
+        with self.assertRaisesRegex(ValueError, "OCI image index"):
+            self.verify()
+        self.index["mediaType"] = "application/vnd.oci.image.index.v1+json"
+        arm, amd = self.index["manifests"]
+        amd["digest"] = arm["digest"]
+        with self.assertRaisesRegex(ValueError, "distinct platform manifests"):
+            self.verify()
+        self.assertFalse(self.platforms)
+
+    def test_x86_64_must_match_the_approved_marker_and_locked_runner(self):
+        self.hashes["amd64"] = self.hashes["arm64"]
+        with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
+            self.verify()
+        self.hashes["amd64"] = self.lock["binary_sha256"]["amd64"]
+        self.markers["amd64"]["profile_revision"] += 1
+        with self.assertRaisesRegex(ValueError, "marker differs on profile_revision"):
+            self.verify()
+
+    def test_x86_64_must_be_from_the_same_source_and_lock(self):
+        for field, value in (("source_revision", "0"*40), ("lock_digest", "sha256:" + "0"*64)):
+            with self.subTest(field=field), patch.dict(self.markers["amd64"], {field: value}):
+                with self.assertRaisesRegex(ValueError, f"differs from ARM64 on {field}"):
+                    self.verify()
+
+
 class MacGuestRootfs(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="runner-guest-test-")

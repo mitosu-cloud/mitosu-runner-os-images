@@ -287,7 +287,7 @@ jobs:
           [[ "$approved_manifest" =~ ^[a-f0-9]{128}$ ]]
           printf 'manifest_sha512=%s\n' "$approved_manifest" >> "$GITHUB_OUTPUT"
 
-      - name: Verify OCI image provenance
+      - name: Verify OCI image provenance and workload platforms
         run: |
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io \

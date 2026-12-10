@@ -103,7 +103,7 @@ def verify_workload(cid, arch, attestation, lock):
     def reader(path, limit, keep_bytes=False):
         return read_file(cid, path, limit, keep_bytes=keep_bytes)
 
-    verify_workload_files(reader, arch, attestation, lock)
+    return verify_workload_files(reader, arch, attestation, lock)
 
 
 def require_locked_runner(lock, reference, transport):
@@ -196,9 +196,15 @@ def verify_local_amd64(reference, approved_workload, lock):
             and labels.get("dev.mitosu.runner.digest") == runner_source,
             "workload image labels differ from the selected profile and locked runner")
     with stopped_container(reference, "amd64") as cid:
-        _, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
-        verify_workload_marker(json.loads(raw), "amd64", attestation)
-        verify_runner_binary(read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)[0], "amd64", lock)
+        verify_amd64_counterpart(cid, attestation, lock)
+
+
+def verify_amd64_counterpart(cid, attestation, lock):
+    _, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
+    marker = json.loads(raw)
+    verify_workload_marker(marker, "amd64", attestation)
+    verify_runner_binary(read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)[0], "amd64", lock)
+    return marker
 
 
 def verify_workload_marker(marker, arch, attestation):
@@ -221,8 +227,10 @@ def verify_workload_files(reader, arch, attestation, lock):
     require(attestation["guest_target"] == expected_target, "runner target differs from the pack")
     marker_hash, raw = reader(MARKER, 65536, keep_bytes=True)
     require(marker_hash == attestation["marker_sha256"], "signed image marker hash mismatch")
-    verify_workload_marker(json.loads(raw), arch, attestation)
+    marker = json.loads(raw)
+    verify_workload_marker(marker, arch, attestation)
     verify_runner_binary(reader(RUNNER_PATH, RUNNER_FILE_LIMIT)[0], arch, lock)
+    return marker
 
 
 def artifact_path(directory, relative):
@@ -378,20 +386,59 @@ def verify_macos_rootfs(directory, lock):
         print("Verified packaged runner, image marker, and rootfs binding in", name)
 
 
+def verify_workload_index(reference):
+    index = json.loads(docker("manifest", "inspect", reference))
+    require(isinstance(index, dict) and index.get("schemaVersion") == 2 and index.get("mediaType") in (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+    ), "macOS workload reference must identify an OCI image index")
+    images = index.get("manifests")
+    require(isinstance(images, list)
+            and all(isinstance(image, dict) and isinstance(image.get("platform"), dict) for image in images),
+            "workload index manifests must declare their platforms")
+    digests = set()
+    for arch in ("arm64", "amd64"):
+        platform = [image for image in images
+                    if image["platform"].get("os") == "linux" and image["platform"].get("architecture") == arch]
+        require(len(platform) == 1, f"workload index requires exactly one linux/{arch} image")
+        image = platform[0]
+        digest = image.get("digest")
+        require(image.get("mediaType") in (
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ) and isinstance(digest, str) and re.fullmatch(DIGEST, digest), f"invalid linux/{arch} workload manifest")
+        digests.add(digest)
+    require(len(digests) == 2, "workload index must have distinct platform manifests")
+
+
 def verify_pack(directory):
     manifest = json.loads((directory / "manifest.json").read_bytes())
     lock = load_runner_lock()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}[manifest["target_arch"]]
+    macos = manifest["target_os"] == "macos"
+    require(not macos or arch == "arm64", "macOS workload packs require Apple Silicon")
     records = [entry for entry in manifest["oci_images"] if entry.get("attestation") is not None]
     require(records, "missing attested workload images")
     for entry in records:
         ref = entry["reference"]
         require(re.fullmatch(r"ghcr\.io/mitosu-cloud/[a-z0-9._/-]+@" + DIGEST, ref),
                 "expected an immutable workload reference")
+        if macos:
+            verify_workload_index(ref)
+        attestation = entry["attestation"]
         docker("pull", "--platform", "linux/" + arch, ref)
         with stopped_container(ref, arch) as cid:
-            verify_workload(cid, arch, entry["attestation"], lock)
-        print("Verified packaged runner in", ref)
+            native = verify_workload(cid, arch, attestation, lock)
+        print(f"Verified linux/{arch} packaged runner in {ref}")
+        if macos:
+            docker("pull", "--platform", "linux/amd64", ref)
+            with stopped_container(ref, "amd64") as cid:
+                counterpart = verify_amd64_counterpart(cid, attestation, lock)
+            for field, pattern in (("source_revision", r"[a-f0-9]{40,64}"), ("lock_digest", DIGEST)):
+                expected = native.get(field)
+                require(isinstance(expected, str) and re.fullmatch(pattern, expected)
+                        and counterpart.get(field) == expected, f"x86-64 workload differs from ARM64 on {field}")
+            print(f"Verified linux/amd64 packaged runner and build identity in {ref}")
 
 
 def load_runner_lock():
