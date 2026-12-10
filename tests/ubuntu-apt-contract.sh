@@ -13,6 +13,7 @@ mkdir "$staging/bin" "$staging/lists" "$staging/archives"
 # Direct the real install script to private fixtures instead of system paths.
 sed -e "s|/run/secrets/ubuntu_ca|$staging/ca.pem|g" \
     -e "s|/usr/share/mitosu/ubuntu-inrelease.sha256|$staging/InRelease.sha256|g" \
+    -e "s|/etc/apt/sources.list.d/ubuntu.sources|$staging/ubuntu.sources|g" \
     -e "s|/var/lib/apt/lists|$staging/lists|g" \
     -e "s|/var/cache/apt/archives|$staging/archives|g" \
     -e "s|/usr/lib/apt/apt-helper|$staging/bin/apt-helper|g" \
@@ -21,6 +22,13 @@ sed -e "s|/run/secrets/ubuntu_ca|$staging/ca.pem|g" \
 printf 'fixture authority\n' > "$staging/ca.pem"
 printf 'verified metadata fixture\n' > "$staging/locked"
 printf '%s  InRelease\n' "$(sha256_file "$staging/locked")" > "$staging/InRelease.sha256"
+cat > "$staging/ubuntu.sources" <<'EOF'
+Types: deb
+URIs: https://snapshot.ubuntu.com/ubuntu/20260724T000000Z
+Suites: resolute
+Components: main universe restricted multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+EOF
 
 cat > "$staging/bin/apt-get" <<'MOCK'
 #!/usr/bin/env bash
@@ -29,9 +37,12 @@ test "$2" = "Acquire::https::CAInfo=$APT_FIXTURE/ca.pem"
 test "$4" = 'Acquire::https::Verify-Peer=true'
 test "$6" = 'Acquire::https::Verify-Host=true'
 test "${10}" = 'Dir::Etc::sourceparts=-'
-test "${12}" = 'Acquire::Retries=4'
-test "${14}" = 'Acquire::https::Timeout=45'
-shift 14
+local_sources=${8#Dir::Etc::sourcelist=}
+grep -Fxq 'URIs: file:/run/ubuntu-archive' "$local_sources"
+grep -Fxq 'Targets: Packages' "$local_sources"
+grep -Fxq 'By-Hash: no' "$local_sources"
+grep -Fxq 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' "$local_sources"
+shift 10
 case "$1" in
   -o)
     if [[ "$2" == 'Acquire::ForceHash=sha256' ]]; then
@@ -44,7 +55,7 @@ case "$1" in
         name=example.deb
       fi
       printf "'%s' %s 23 SHA256:%s\n" \
-        https://snapshot.ubuntu.com/ubuntu/20260724T000000Z/pool/main/e/example/example.deb \
+        file:/run/ubuntu-archive/pool/main/e/example/example.deb \
         "$name" "$(sha256sum "$APT_FIXTURE/locked" | awk '{print $1}')"
       exit 0
     fi
@@ -118,3 +129,41 @@ done
 printf 'ok - Ubuntu install rejects missing or changed metadata and update errors\n'
 printf 'ok - Ubuntu install requires safe download paths and verified package hashes\n'
 printf 'ok - Ubuntu package mirror fallback retains the SHA-256 from the snapshot\n'
+
+mkdir "$staging/cache"
+printf 'signed package index contents\n' > "$staging/index"
+index_digest=$(sha256_file "$staging/index")
+index_size=$(wc -c < "$staging/index" | tr -d ' ')
+cp "$staging/index" "$staging/cache/$index_digest"
+{
+  printf 'Suite: resolute\nSHA256:\n'
+  for component in main universe restricted multiverse; do
+    printf ' %s %s %s/binary-arm64/Packages\n' "$index_digest" "$index_size" "$component"
+  done
+} > "$staging/release"
+release_digest=$(sha256_file "$staging/release")
+cp "$staging/release" "$staging/cache/$release_digest"
+jq -n --arg release_digest "$release_digest" '{
+  package_repositories: [{
+    id: "resolute", metadata: {arm64: {
+      url: "https://snapshot.ubuntu.com/ubuntu/20260724T000000Z/dists/resolute/InRelease",
+      sha256: $release_digest
+    }}
+  }]
+}' > "$staging/lock.json"
+printf '#!/bin/sh\nexit 99\n' > "$staging/bin/curl"
+chmod 0755 "$staging/bin/curl"
+stage_indexes() {
+  python3 "$REPOSITORY_ROOT/scripts/stage-ubuntu-indexes.py" "$staging/lock.json" arm64 \
+    "$staging/cache" "$1" "$staging/ca.pem"
+}
+stage_indexes "$staging/mirror"
+for component in main universe restricted multiverse; do
+  cmp "$staging/index" "$staging/mirror/dists/resolute/$component/binary-arm64/Packages"
+done
+printf 'different index contents\n' > "$staging/cache/$index_digest"
+if stage_indexes "$staging/untrusted" > "$staging/refused" 2>&1; then
+  die 'staged Ubuntu indexes accepted a corrupt cache'
+fi
+grep -Fq 'corrupt cached Ubuntu package index' "$staging/refused"
+printf 'ok - Ubuntu stages exact signed indexes from cache and rejects changed bytes\n'

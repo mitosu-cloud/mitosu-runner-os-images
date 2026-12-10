@@ -56,18 +56,20 @@ every package-repository metadata file. Verify the external repository state:
 make verify-inputs
 ```
 
-Ubuntu builds use the locked snapshot suites for each architecture. APT
-verifies HTTPS using the build host's CA bundle, and the build checks the
-SHA-256 of every fetched InRelease file before installing any packages.
-Snapshot requests retry transient failures and still require the exact locked metadata.
-The builder rechecks cached metadata under `MITOSU_BUILD_ROOT/repository-metadata`
-when the build root is reused. APT still verifies the indexes it receives inside the image.
+Ubuntu builds use the locked snapshot suites for each architecture. The builder
+checks each InRelease SHA-256 against the OS lock and each package index against
+that InRelease. It rechecks cached files under
+`MITOSU_BUILD_ROOT/repository-metadata` when the build root is reused.
+The builder mounts the staged indexes read-only for APT. APT checks the Ubuntu
+signatures and index digests inside the build before resolving any packages.
+The install step checks the InRelease digests against the OS lock again.
 APT derives the package download plan from those verified indexes. The build
 fetches up to four packages at a time and checks each SHA-256 before installation.
 On a failed package request it can fetch the same bytes from Canonical's
 architecture-specific package mirror or Ubuntu's primary Launchpad archive.
 Both routes use the original SHA-256 from the snapshot.
-The CA bundle is mounted only during each install step. Set
+HTTPS package downloads use the build host's CA bundle, which is mounted only
+during each install step. Set
 `MITOSU_BUILD_CA_BUNDLE` if your builder uses a different PEM bundle than the
 system default.
 

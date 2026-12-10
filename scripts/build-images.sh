@@ -15,6 +15,18 @@ profile=common
 runner_image=
 runner_source_digest=
 runner_archive=
+runner_stage=
+ubuntu_stage=
+
+cleanup() {
+  if [[ -n $runner_stage ]]; then
+    rm -rf -- "$runner_stage"
+  fi
+  if [[ -n $ubuntu_stage ]]; then
+    rm -rf -- "$ubuntu_stage"
+  fi
+}
+trap cleanup EXIT
 
 usage() {
   cat <<'EOF'
@@ -133,7 +145,6 @@ fi
 if [[ -n $runner_archive ]]; then
   require_command python3
   runner_stage=$(make_private_temp_dir archived-runner)
-  trap 'rm -rf -- "$runner_stage"' EXIT
   python3 "$SCRIPT_DIR/verify-runner-images.py" extract-archive-runner \
     "$runner_archive" "$architecture" "$runner_stage/mitosurunner"
   runner_input=locked-archive
@@ -283,7 +294,7 @@ case $family in
       [[ $url == "https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot/dists/$suite/InRelease" ]] ||
         die "Ubuntu repository URL does not match the locked snapshot and suite: $suite"
       ubuntu_suites+=("$suite")
-      ubuntu_checksums+=("$checksum  snapshot.ubuntu.com_ubuntu_${ubuntu_snapshot}_dists_${suite}_InRelease")
+      ubuntu_checksums+=("$checksum  _run_ubuntu-archive_dists_${suite}_InRelease")
     done < <(jq -r --arg arch "$architecture" '
       .package_repositories[] | [.id, .metadata[$arch].url, .metadata[$arch].sha256] | @tsv
     ' "$absolute_lock")
@@ -301,8 +312,14 @@ case $family in
     [[ -f $ubuntu_ca_bundle && -r $ubuntu_ca_bundle && -s $ubuntu_ca_bundle ]] ||
       die 'Ubuntu builds need a readable host CA bundle in MITOSU_BUILD_CA_BUNDLE'
 
+    require_command python3
+    ubuntu_stage=$(make_private_temp_dir ubuntu-indexes)
+    python3 "$SCRIPT_DIR/stage-ubuntu-indexes.py" "$absolute_lock" "$architecture" \
+      "$(ensure_build_root)/repository-metadata" "$ubuntu_stage/archives" "$ubuntu_ca_bundle"
+
     build_arguments+=(
       --secret "id=ubuntu_ca,src=$ubuntu_ca_bundle"
+      --volume "$ubuntu_stage/archives:/run/ubuntu-archive:ro"
       --build-arg "COMMON_PACKAGES=$common_packages"
       --build-arg "UBUNTU_SNAPSHOT=$ubuntu_snapshot"
       --build-arg "UBUNTU_SUITES=$(IFS=' '; printf '%s' "${ubuntu_suites[*]}")"
