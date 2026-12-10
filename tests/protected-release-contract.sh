@@ -614,8 +614,50 @@ grep -Fq 'Release checksums differ from the verified pack.' "$workflow" ||
 if grep -Fq 'sha256sum --check --strict SHA256SUMS' "$workflow"; then
   fail 'runtime-pack publication trusts file names from downloaded checksums'
 fi
+# shellcheck disable=SC2016
+grep -Fq 'subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS' "$workflow" ||
+  fail 'runtime-pack attestation does not use the verified snapshot'
+awk '
+  /upload-runtime-pack-release.sh --verify "\$draft_assets" "\$CHECKSUMS_SHA256"/ { verified = NR }
+  /--draft=false/ { publish = NR }
+  END { exit !(verified > 0 && verified < publish) }
+' "$workflow" || fail 'draft publication does not verify the approved checksum inventory'
+
+published="$staging/publish-fixture"
+mkdir -m 0700 "$published"
+printf 'verified manifest\n' > "$published/manifest.json"
+printf 'verified payload\n' > "$published/payload.zst"
+write_publish_checksums() {
+  (
+    cd "$published"
+    for name in manifest.json payload.zst; do
+      printf '%s  %s\n' "$(sha256_file "$name")" "$name"
+    done
+  ) > "$published/SHA256SUMS"
+}
+write_publish_checksums
+publish_digest=$(sha256_file "$published/SHA256SUMS")
+"$release_uploader" --verify "$published" "$publish_digest"
+printf 'changed payload\n' > "$published/payload.zst"
+if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-payload.log" 2>&1; then
+  fail 'publication accepted changed asset bytes'
+fi
+grep -Fq 'release assets differ from the approved checksum inventory' "$staging/changed-payload.log"
+write_publish_checksums
+if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-checksums.log" 2>&1; then
+  fail 'publication accepted a refreshed checksum list for changed bytes'
+fi
+grep -Fq 'SHA256SUMS differs from the approved digest' "$staging/changed-checksums.log"
+pass 'runtime-pack publication binds the draft inventory and assets to the approved snapshot'
+
 grep -Fq 'Remove incomplete draft after publication failure' "$workflow" ||
   fail 'runtime-pack publication does not clean failed draft releases'
+# shellcheck disable=SC2016
+grep -Fq 'steps.publish.outputs.created_release_id !=' "$workflow" ||
+  fail 'runtime-pack publication may clean a draft it did not create'
+# shellcheck disable=SC2016
+grep -Fq '"$release_id" == "$CREATED_RELEASE_ID" && "$is_draft" == true' "$workflow" ||
+  fail 'draft cleanup is not restricted to its recorded ID'
 # Keep the workflow's immutable revision expression literal.
 # shellcheck disable=SC2016
 grep -Fq 'WORKFLOW_SHA: ${{ github.workflow_sha }}' "$workflow" ||

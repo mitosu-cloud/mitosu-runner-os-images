@@ -3,36 +3,76 @@
 set -euo pipefail
 IFS=$'\n\t'
 umask 077
+export LC_ALL=C
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
 
-(($# == 3)) || die 'usage: upload-runtime-pack-release.sh OWNER/REPOSITORY RELEASE-ID RELEASE-DIRECTORY'
-repository=$1
-release_id=$2
-release_dir=${3%/}
+if (($# == 3)) && [[ $1 == --verify ]]; then
+  verify_only=true
+  release_dir=${2%/}
+  checksum_digest=$3
+elif (($# == 4)); then
+  verify_only=false
+  repository=$1
+  release_id=$2
+  release_dir=${3%/}
+  checksum_digest=$4
+else
+  die 'usage: upload-runtime-pack-release.sh [--verify | OWNER/REPOSITORY RELEASE-ID] RELEASE-DIRECTORY CHECKSUMS-SHA256'
+fi
 
-[[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'invalid GitHub repository'
-[[ $release_id =~ ^[1-9][0-9]{0,19}$ ]] || die 'invalid GitHub release ID'
+require_command realpath
 [[ $release_dir == /* && -d $release_dir && ! -L $release_dir ]] ||
   die 'release directory must be an absolute, non-symlink directory'
 test "$(realpath -e -- "$release_dir")" = "$release_dir" ||
   die 'release directory must use its canonical path'
-[[ -n ${GH_TOKEN:-} && $GH_TOKEN != *$'\n'* ]] || die 'GH_TOKEN is required and must be one line'
-
-require_command curl
-require_command gh
-require_command jq
-require_command realpath
+[[ $checksum_digest =~ ^[a-f0-9]{64}$ ]] || die 'invalid approved SHA256SUMS digest'
 
 staging=$(mktemp -d -- /tmp/mitosu-release-upload.XXXXXXXX)
-curl_config="$staging/curl.conf"
-response="$staging/response.json"
 cleanup() {
   rm -rf -- "$staging"
 }
 trap cleanup EXIT
+
+shopt -s dotglob nullglob
+assets=("$release_dir/"*)
+((${#assets[@]} > 1)) || die 'release directory must contain SHA256SUMS and assets'
+for asset in "${assets[@]}"; do
+  [[ -f $asset && ! -L $asset ]] || die "unsafe release asset: $asset"
+  name=${asset##*/}
+  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$ ]] || die "unsafe release asset name: $name"
+done
+
+checksums="$staging/SHA256SUMS"
+cp -P -- "$release_dir/SHA256SUMS" "$checksums"
+[[ -f $checksums && ! -L $checksums ]] || die 'unsafe SHA256SUMS'
+[[ $(sha256_file "$checksums") == "$checksum_digest" ]] ||
+  die 'SHA256SUMS differs from the approved digest'
+{
+  for asset in "${assets[@]}"; do
+    name=${asset##*/}
+    [[ $name == SHA256SUMS ]] && continue
+    digest=$(sha256_file "$asset") || die "could not hash release asset: $name"
+    printf '%s  %s\n' "$digest" "$name"
+  done
+} > "$staging/actual-checksums"
+cmp -s -- "$staging/actual-checksums" "$checksums" ||
+  die 'release assets differ from the approved checksum inventory'
+if [[ $verify_only == true ]]; then
+  exit 0
+fi
+
+[[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'invalid GitHub repository'
+[[ $release_id =~ ^[1-9][0-9]{0,19}$ ]] || die 'invalid GitHub release ID'
+[[ -n ${GH_TOKEN:-} && $GH_TOKEN != *$'\n'* ]] || die 'GH_TOKEN is required and must be one line'
+require_command curl
+require_command gh
+require_command jq
+
+curl_config="$staging/curl.conf"
+response="$staging/response.json"
 {
   printf 'header = "Accept: application/vnd.github+json"\n'
   printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN"
@@ -43,19 +83,17 @@ existing_count=$(gh api "repos/$repository/releases/$release_id/assets" --pagina
   --jq '. | length' | awk '{total += $1} END {print total + 0}')
 test "$existing_count" -eq 0 || die 'release must not contain assets before upload'
 
-entry_count=$(find "$release_dir" -mindepth 1 -maxdepth 1 -printf . | wc -c)
-mapfile -d '' assets < <(
-  find "$release_dir" -mindepth 1 -maxdepth 1 -type f -print0 | sort -z
-)
-((entry_count > 0 && entry_count == ${#assets[@]})) ||
-  die 'release directory must contain only regular files'
-
 for asset in "${assets[@]}"; do
   [[ -f $asset && ! -L $asset ]] || die "unsafe release asset: $asset"
   name=${asset##*/}
-  [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$ ]] || die "unsafe release asset name: $name"
+  if [[ $name == SHA256SUMS ]]; then
+    expected_digest="sha256:$checksum_digest"
+  else
+    digest=$(awk -v asset_name="$name" '$2 == asset_name { print $1 }' "$checksums")
+    [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "missing approved checksum for $name"
+    expected_digest="sha256:$digest"
+  fi
   expected_size=$(stat -c %s -- "$asset")
-  expected_digest="sha256:$(sha256_file "$asset")"
   ((expected_size > 0 && expected_size < 2147483648)) ||
     die "release asset has unsafe size: $name"
   upload_url="https://uploads.github.com/repos/$repository/releases/$release_id/assets?name=$name"

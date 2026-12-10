@@ -234,14 +234,16 @@ attesting or uploading it.
 It signs and stages the exact signed manifest, signature, public handoff and
 compressed payloads. The final job authenticates the manifest with both approved
 public keys before validating the file inventory or decompressing artifacts.
-It regenerates the checksum list from the verified files and requires an
-exact match to `SHA256SUMS` before attesting or uploading the draft. It
-independently downloads and compares all draft assets, then publishes and
-checks `isImmutable`. It verifies every
+It regenerates the checksum list from its private copy, checks it against
+`SHA256SUMS`, and uses that same verified snapshot for attestation and
+upload. The handoff must name the approved release URL. The publisher
+checks upload receipts and the downloaded draft against the checksum
+digest established during verification, then publishes and checks
+`isImmutable`. It verifies every
 public asset again without GitHub credentials using bounded HTTPS-only GitHub
 asset redirects. Only a successful result removes the transient signed-output
-Actions artifact. Existing tags are refused; an interrupted
-draft is retained for inspection and is not silently overwritten. A public
+Actions artifact. The publisher refuses existing tags and drafts. After a
+failed publication it can remove only the draft ID created by that attempt. A public
 verification failure leaves the immutable release and failed workflow as
 evidence; it does not claim successful installation qualification.
 

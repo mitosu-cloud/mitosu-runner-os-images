@@ -390,7 +390,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish
-      RELEASE_DIR: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
+      RELEASE_INPUT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
     steps:
       - name: Download signed release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -405,12 +405,14 @@ jobs:
           persist-credentials: false
 
       - name: Reverify signed release bytes
+        id: verified
         env:
           APPROVAL_B64: ${{ inputs.approval_b64 }}
           APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
           PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
@@ -419,24 +421,42 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             ca-certificates curl jq python3-jsonschema zstd
-          install -d -m 0700 "$RUNNER_TEMP/signed-pack"
-          cp -- "$RELEASE_DIR/"* "$RUNNER_TEMP/signed-pack/"
-          rm -- "$RUNNER_TEMP/signed-pack/SHA256SUMS"
-          verification=(--pack-dir "$RUNNER_TEMP/signed-pack" --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)")
-          ./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
-            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$RUNNER_TEMP/signed-pack/manifest.json"
-          pin="$RUNNER_TEMP/runtime-pack-pq-public.der"
-          printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
-          verification+=(--ml-dsa-87-public-key "$pin")
-          ./scripts/verify-runtime-pack.sh "${verification[@]}"
+          staging=$(mktemp -d -- "$RUNNER_TEMP/verified-runtime-release.XXXXXXXX")
+          pack="$staging/pack"
+          install -d -m 0700 "$pack"
+          shopt -s dotglob nullglob
+          for asset in "$RELEASE_INPUT/"*; do
+            [[ -f $asset && ! -L $asset ]]
+            cp -P -- "$asset" "$pack/"
+          done
+          checksum="$staging/downloaded-checksums"
+          mv -- "$pack/SHA256SUMS" "$checksum"
           (
-            cd "$RUNNER_TEMP/signed-pack"
+            cd "$pack"
             export LC_ALL=C
             sha256sum -- *
-          ) | cmp -s -- - "$RELEASE_DIR/SHA256SUMS" || {
+          ) > "$staging/verified-checksums"
+          cmp -s -- "$staging/verified-checksums" "$checksum" || {
             echo 'Release checksums differ from the verified pack.' >&2
             exit 1
           }
+
+          verification=(--pack-dir "$pack" --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)")
+          ./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$pack/manifest.json"
+          pin="$staging/runtime-pack-pq-public.der"
+          printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
+          verification+=(--ml-dsa-87-public-key "$pin")
+          ./scripts/verify-runtime-pack.sh "${verification[@]}"
+          jq -e --arg source "$SOURCE_BASE_URL" \
+            '.source.type == "https" and .source.base_url == $source' \
+            "$pack/release-handoff.json" >/dev/null
+          install -m 0400 -- "$staging/verified-checksums" "$pack/SHA256SUMS"
+          checksum_hash=$(sha256sum -- "$staging/verified-checksums")
+          checksum_hash=${checksum_hash%% *}
+          ./scripts/upload-runtime-pack-release.sh --verify "$pack" "$checksum_hash"
+          chmod a-w -- "$pack/"*
+          printf 'directory=%s\nchecksums_sha256=%s\n' "$pack" "$checksum_hash" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned GitHub CLI
         id: gh_cli
@@ -448,7 +468,7 @@ jobs:
         id: provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
-          subject-checksums: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output/SHA256SUMS
+          subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS
 
       - name: Publish immutable GitHub release
         id: publish
@@ -457,7 +477,10 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_DIR: ${{ steps.verified.outputs.directory }}
+          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
         run: |
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             printf 'error: release already exists: %s\n' "$RELEASE_TAG" >&2
             exit 1
@@ -482,13 +505,15 @@ jobs:
           release_id=$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --json databaseId --jq .databaseId)
+          [[ "$release_id" =~ ^[1-9][0-9]{0,19}$ ]]
+          printf 'created_release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
           ./scripts/upload-runtime-pack-release.sh \
-            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR"
+            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           # Check server-stored bytes before publishing and locking the release.
-          install -d -m 0700 "$RUNNER_TEMP/draft-assets"
+          draft_assets=$(mktemp -d -- "$RUNNER_TEMP/draft-assets.XXXXXXXX")
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$RUNNER_TEMP/draft-assets"
-          diff --recursive -- "$RELEASE_DIR" "$RUNNER_TEMP/draft-assets"
+            --dir "$draft_assets"
+          ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$CHECKSUMS_SHA256"
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           test "$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -496,9 +521,12 @@ jobs:
             --jq .isImmutable)" = true
 
       - name: Remove incomplete draft after publication failure
-        if: failure() && steps.gh_cli.outcome == 'success' && steps.publish.outcome == 'failure'
+        if: >-
+          ${{ failure() && steps.gh_cli.outcome == 'success' &&
+              steps.publish.outcome == 'failure' && steps.publish.outputs.created_release_id != '' }}
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          CREATED_RELEASE_ID: ${{ steps.publish.outputs.created_release_id }}
         run: |
           release_record=$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -506,14 +534,18 @@ jobs:
             --jq '[.databaseId, .isDraft] | @tsv' 2>/dev/null || true)
           if [[ -n "$release_record" ]]; then
             IFS=$'\t' read -r release_id is_draft <<< "$release_record"
-            [[ "$release_id" =~ ^[0-9]+$ && "$is_draft" == true ]]
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            if [[ "$release_id" =~ ^[1-9][0-9]{0,19}$ && "$release_id" == "$CREATED_RELEASE_ID" && "$is_draft" == true ]]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            fi
           fi
 
       - name: Verify anonymous public GitHub asset delivery
         env:
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
+          RELEASE_DIR: ${{ steps.verified.outputs.directory }}
+          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
         run: |
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           python3 ./scripts/fetch-runtime-pack-release.py \
             --base-url "$SOURCE_BASE_URL" --expected-pack "$RELEASE_DIR"
 
