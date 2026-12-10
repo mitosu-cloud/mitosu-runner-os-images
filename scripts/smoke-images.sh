@@ -223,6 +223,12 @@ reported_transport=$(run_podman run --rm --network none --read-only \
   die 'live runner transport differs from the image marker'
 runner_transport=$reported_transport
 
+if [[ $family == ubuntu ]]; then
+  run_podman run --rm --network none --read-only \
+    --user 0:0 --entrypoint /bin/sh "$image_reference" -c \
+    'test ! -e /run/ubuntu-archive/dists && test ! -e /run/secrets/ubuntu_ca'
+fi
+
 case $profile in
   node)
     acp_application_root=/var/lib/mitosu/apps/claude

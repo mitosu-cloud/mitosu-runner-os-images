@@ -167,3 +167,25 @@ if stage_indexes "$staging/untrusted" > "$staging/refused" 2>&1; then
 fi
 grep -Fq 'corrupt cached Ubuntu package index' "$staging/refused"
 printf 'ok - Ubuntu stages exact signed indexes from cache and rejects changed bytes\n'
+
+rm "$staging/cache/$index_digest"
+cat > "$staging/bin/curl" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+while [[ "$1" != --output ]]; do shift; done
+target=$2
+case "$3" in
+  https://snapshot.ubuntu.com/ubuntu/20260724T000000Z/dists/resolute/*/by-hash/SHA256/*)
+    test "${3##*/}" = "$(sha256sum "$APT_FIXTURE/index" | awk '{print $1}')"
+    cp "$APT_FIXTURE/index" "$target"
+    ;;
+  *)
+    printf 'incorrect bytes\n' > "$target"
+    ;;
+esac
+MOCK
+chmod 0755 "$staging/bin/curl"
+stage_indexes "$staging/fallback"
+cmp "$staging/index" "$staging/cache/$index_digest"
+cmp "$staging/index" "$staging/fallback/dists/resolute/main/binary-arm64/Packages"
+printf 'ok - Ubuntu only caches index downloads matching the signed digest\n'
