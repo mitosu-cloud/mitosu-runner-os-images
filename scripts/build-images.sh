@@ -28,6 +28,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
+stage_toolchain() {
+  local url=$1 digest=$2 filename=$3
+  local cached downloaded actual
+
+  [[ $url =~ ^https:// && $digest =~ ^[0-9a-f]{64}$ ]] ||
+    die "invalid locked toolchain source for $filename"
+  cached="$toolchain_cache/$digest"
+  downloaded="$cached"
+  if [[ ! -f $cached ]]; then
+    downloaded="$ubuntu_stage/$filename"
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+      --cacert "$ubuntu_ca_bundle" --retry 3 --retry-all-errors --retry-max-time 180 \
+      --connect-timeout 10 --max-time 90 --output "$downloaded" "$url"
+  fi
+  actual=$(sha256_file "$downloaded")
+  [[ $actual == "$digest" ]] || die "locked toolchain digest mismatch for $filename"
+  if [[ $downloaded != "$cached" ]]; then
+    mv -f -- "$downloaded" "$cached"
+  fi
+  install -m 0644 -- "$cached" "$ubuntu_stage/toolchains/$filename"
+}
+
 usage() {
   cat <<'EOF'
 Usage: scripts/build-images.sh --distribution ID [options]
@@ -262,17 +284,13 @@ fi
 case $profile in
   node)
     build_arguments+=(
-      --build-arg "TOOLCHAIN_URL=$toolchain_url"
       --build-arg "TOOLCHAIN_SHA256=$toolchain_sha256"
     )
     ;;
   python)
     build_arguments+=(
-      --build-arg "TOOLCHAIN_URL=$toolchain_url"
       --build-arg "TOOLCHAIN_SHA256=$toolchain_sha256"
-      --build-arg "PYTHON_SOURCE_URL=$python_source_url"
       --build-arg "PYTHON_SOURCE_SHA256=$python_source_sha256"
-      --build-arg "UV_URL=$uv_url"
       --build-arg "UV_SHA256=$uv_sha256"
     )
     ;;
@@ -316,6 +334,18 @@ case $family in
     ubuntu_stage=$(make_private_temp_dir ubuntu-indexes)
     python3 "$SCRIPT_DIR/stage-ubuntu-indexes.py" "$absolute_lock" "$architecture" \
       "$(ensure_build_root)/repository-metadata" "$ubuntu_stage/archives" "$ubuntu_ca_bundle"
+
+    if [[ $profile != common ]]; then
+      toolchain_cache="$(ensure_build_root)/toolchains"
+      mkdir -p -- "$toolchain_cache"
+      install -d -m 0755 -- "$ubuntu_stage/toolchains"
+      stage_toolchain "$toolchain_url" "$toolchain_sha256" node.tar.xz
+      if [[ $profile == python ]]; then
+        stage_toolchain "$python_source_url" "$python_source_sha256" python.tar.xz
+        stage_toolchain "$uv_url" "$uv_sha256" uv.tar.gz
+      fi
+      build_arguments+=(--volume "$ubuntu_stage/toolchains:/run/ubuntu-toolchains:ro")
+    fi
 
     build_arguments+=(
       --secret "id=ubuntu_ca,src=$ubuntu_ca_bundle"

@@ -63,6 +63,10 @@ that InRelease. It rechecks cached files under
 The builder mounts the staged indexes read-only for APT. APT checks the Ubuntu
 signatures and index digests inside the build before resolving any packages.
 The install step checks the InRelease digests against the OS lock again.
+The builder also downloads and verifies the locked toolchain archives before
+starting the profile build. It reuses archives by SHA-256 from
+`MITOSU_BUILD_ROOT/toolchains`. The image build checks each archive again
+before extraction from its read-only mount.
 APT derives the package download plan from those verified indexes. The build
 fetches up to four packages at a time and checks each SHA-256 before installation.
 On a failed package request it can fetch the same bytes from Canonical's

@@ -226,7 +226,11 @@ runner_transport=$reported_transport
 if [[ $family == ubuntu ]]; then
   run_podman run --rm --network none --read-only \
     --user 0:0 --entrypoint /bin/sh "$image_reference" -c \
-    'test ! -e /run/ubuntu-archive/dists && test ! -e /run/secrets/ubuntu_ca'
+    'for path in /run/ubuntu-archive/dists /run/secrets/ubuntu_ca \
+       /run/ubuntu-toolchains/node.tar.xz /run/ubuntu-toolchains/python.tar.xz /run/ubuntu-toolchains/uv.tar.gz
+     do
+       test ! -e "$path" || exit 1
+     done'
 fi
 
 case $profile in

@@ -88,7 +88,6 @@ FROM common AS node
 
 ARG BASE_IMAGE
 ARG PROFILE_PACKAGES
-ARG TOOLCHAIN_URL
 ARG TOOLCHAIN_SHA256
 ARG IMAGE_ID
 ARG TARGET_ARCH
@@ -103,12 +102,10 @@ ARG TOOLCHAINS_JSON
 USER 0:0
 RUN --mount=type=secret,id=ubuntu_ca,mode=0444 /usr/local/libexec/mitosu-install-locked-packages $PROFILE_PACKAGES \
     && rm -f /usr/local/libexec/mitosu-install-locked-packages \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$TOOLCHAIN_URL" --output /tmp/node.tar.xz \
-    && printf '%s  %s\n' "$TOOLCHAIN_SHA256" /tmp/node.tar.xz | sha256sum --check --strict \
+    && printf '%s  %s\n' "$TOOLCHAIN_SHA256" /run/ubuntu-toolchains/node.tar.xz | sha256sum --check --strict \
     && tar --extract --xz --no-same-owner --no-same-permissions \
        --exclude='*/bin/corepack' --exclude='*/bin/npm' --exclude='*/bin/npx' \
-       --file /tmp/node.tar.xz --directory /usr/local --strip-components 1 \
+       --file /run/ubuntu-toolchains/node.tar.xz --directory /usr/local --strip-components 1 \
     && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
@@ -161,9 +158,7 @@ FROM common AS python
 
 ARG BASE_IMAGE
 ARG PROFILE_PACKAGES
-ARG PYTHON_SOURCE_URL
 ARG PYTHON_SOURCE_SHA256
-ARG UV_URL
 ARG UV_SHA256
 ARG IMAGE_ID
 ARG TARGET_ARCH
@@ -178,22 +173,18 @@ ARG TOOLCHAINS_JSON
 USER 0:0
 RUN --mount=type=secret,id=ubuntu_ca,mode=0444 /usr/local/libexec/mitosu-install-locked-packages $PROFILE_PACKAGES \
     && rm -f /usr/local/libexec/mitosu-install-locked-packages \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$PYTHON_SOURCE_URL" --output /tmp/python.tar.xz \
-    && printf '%s  %s\n' "$PYTHON_SOURCE_SHA256" /tmp/python.tar.xz | sha256sum --check --strict \
+    && printf '%s  %s\n' "$PYTHON_SOURCE_SHA256" /run/ubuntu-toolchains/python.tar.xz | sha256sum --check --strict \
+    && printf '%s  %s\n' "$UV_SHA256" /run/ubuntu-toolchains/uv.tar.gz | sha256sum --check --strict \
     && mkdir /tmp/python-source \
-    && tar --extract --xz --no-same-owner --no-same-permissions --file /tmp/python.tar.xz --directory /tmp/python-source --strip-components 1 \
+    && tar --extract --xz --no-same-owner --no-same-permissions --file /run/ubuntu-toolchains/python.tar.xz --directory /tmp/python-source --strip-components 1 \
     && cd /tmp/python-source \
     && ./configure --prefix=/usr/local --with-ensurepip=install \
     && make -j2 \
     && make install \
     && cd / \
     && ln -sf python3.14 /usr/local/bin/python3 \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$UV_URL" --output /tmp/uv.tar.gz \
-    && printf '%s  %s\n' "$UV_SHA256" /tmp/uv.tar.gz | sha256sum --check --strict \
     && mkdir /tmp/uv \
-    && tar --extract --gzip --no-same-owner --no-same-permissions --file /tmp/uv.tar.gz --directory /tmp/uv --strip-components 1 \
+    && tar --extract --gzip --no-same-owner --no-same-permissions --file /run/ubuntu-toolchains/uv.tar.gz --directory /tmp/uv --strip-components 1 \
     && install -m 0755 /tmp/uv/uv /tmp/uv/uvx /usr/local/bin/ \
     && test "$(python3 --version)" = 'Python 3.14.4' \
     && test "$(uv --version)" = 'uv 0.10.8' \
