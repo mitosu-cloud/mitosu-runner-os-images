@@ -65,7 +65,9 @@ trap 'rm -rf -- "$staging_directory"' EXIT
 
 while IFS=$'\t' read -r repository_id url expected_sha256; do
   output="$staging_directory/$repository_id.metadata"
-  curl --fail --silent --show-error --location --output "$output" "$url"
+  curl --fail --silent --show-error --location \
+    --retry 4 --retry-max-time 120 --connect-timeout 10 --max-time 30 \
+    --output "$output" "$url"
   actual_sha256=$(sha256_file "$output")
   [[ $actual_sha256 == "$expected_sha256" ]] ||
     die "repository metadata changed for $repository_id: expected $expected_sha256, got $actual_sha256"

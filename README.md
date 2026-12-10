@@ -59,6 +59,7 @@ make verify-inputs
 Ubuntu builds use the locked snapshot suites for each architecture. APT
 verifies HTTPS using the build host's CA bundle, and the build checks the
 SHA-256 of every fetched InRelease file before installing any packages.
+Snapshot requests retry transient failures and still require the exact locked metadata.
 The CA bundle is mounted only during each install step. Set
 `MITOSU_BUILD_CA_BUNDLE` if your builder uses a different PEM bundle than the
 system default.

@@ -26,10 +26,13 @@ test "$2" = "Acquire::https::CAInfo=$APT_FIXTURE/ca.pem"
 test "$4" = 'Acquire::https::Verify-Peer=true'
 test "$6" = 'Acquire::https::Verify-Host=true'
 test "${10}" = 'Dir::Etc::sourceparts=-'
-case "${11}" in
+test "${12}" = 'Acquire::Retries=4'
+test "${14}" = 'Acquire::https::Timeout=45'
+shift 14
+case "$1" in
   -o)
-    test "${12}" = 'APT::Update::Error-Mode=any'
-    test "${13}" = update
+    test "$2" = 'APT::Update::Error-Mode=any'
+    test "$3" = update
     case "$APT_RESULT" in
       matching) cp "$APT_FIXTURE/locked" "$APT_FIXTURE/lists/InRelease" ;;
       changed) printf 'different metadata\n' > "$APT_FIXTURE/lists/InRelease" ;;
@@ -38,7 +41,7 @@ case "${11}" in
     esac
     ;;
   install)
-    test "${14}" = example=1
+    test "$4" = example=1
     touch "$APT_FIXTURE/installed"
     ;;
   *) exit 1 ;;

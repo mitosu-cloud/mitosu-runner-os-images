@@ -10,7 +10,8 @@ apt() {
   apt-get -o Acquire::https::CAInfo="$ca_bundle" -o Acquire::https::Verify-Peer=true \
     -o Acquire::https::Verify-Host=true \
     -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources \
-    -o Dir::Etc::sourceparts=- "$@"
+    -o Dir::Etc::sourceparts=- \
+    -o Acquire::Retries=4 -o Acquire::https::Timeout=45 "$@"
 }
 
 rm -rf /var/lib/apt/lists/*
