@@ -88,7 +88,11 @@ case "$APT_RESULT" in
 esac
 cp "$APT_FIXTURE/locked" "${13}"
 MOCK
-printf '#!/bin/sh\ntest "$1" = --print-architecture\nprintf "amd64\\n"\n' > "$staging/bin/dpkg"
+cat > "$staging/bin/dpkg" <<'MOCK'
+#!/bin/sh
+test "$1" = --print-architecture
+printf 'amd64\n'
+MOCK
 chmod 0755 "$staging/bin/apt-get" "$staging/bin/apt-helper" "$staging/bin/dpkg"
 export APT_FIXTURE="$staging" PATH="$staging/bin:$PATH"
 
