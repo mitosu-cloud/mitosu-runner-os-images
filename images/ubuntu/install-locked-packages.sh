@@ -53,6 +53,7 @@ case $(dpkg --print-architecture) in
 esac
 
 install -d -m 0700 -o _apt -g root /var/cache/apt/archives/partial
+# shellcheck disable=SC2016
 xargs -r -n 3 -P 4 sh -eu -c '
   ca=$1 mirror=$2 snapshot=$3 uri=$4 filename=$5 digest=$6
   relative=${uri#file:/run/ubuntu-archive/}

@@ -805,9 +805,13 @@ fi
     fail 'release publication must check workloads against the authenticated runner lock'
 }
 pass 'both protected jobs use the independently authenticated runner lock'
-grep -Fq 'readelf --program-headers --wide "$sandbox"' "$control_workflow" &&
-  grep -Fq 'readelf --dynamic --wide "$sandbox"' "$control_workflow" &&
-  grep -Fq 'sandbox runtime depends on an ELF loader or shared library' "$control_workflow" ||
+# shellcheck disable=SC2016
+grep -Fq 'readelf --program-headers --wide "$sandbox"' "$control_workflow" ||
+  fail 'OpenShell sandbox must inspect ELF program headers'
+# shellcheck disable=SC2016
+grep -Fq 'readelf --dynamic --wide "$sandbox"' "$control_workflow" ||
+  fail 'OpenShell sandbox must inspect dynamic dependencies'
+grep -Fq 'sandbox runtime depends on an ELF loader or shared library' "$control_workflow" ||
   fail 'OpenShell sandbox must reject an ELF interpreter or shared library dependency'
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
