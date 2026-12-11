@@ -564,15 +564,20 @@ control_workflow="$REPOSITORY_ROOT/.github/workflows/openshell-control-images.ym
 awk '
   /bash scripts\/verify-runtime-control-tls[.]sh/ { tls = NR }
   /name: Build exact runtime binaries/ { build = NR }
+  /--output "type=image,name=[$]repository,push=true,push-by-digest=true,name-canonical=true"/ { push = NR }
   /name: Smoke-test exact architecture digests/ { smoke = NR }
   /name: Upload smoke-tested digests/ { upload = NR }
   /[.]source_revision == [$]source_revision/ { verify_source = NR }
   /imagetools create --dry-run/ { preview = NR }
-  /imagetools create --tag/ { publish = NR }
-  /imagetools inspect --raw/ { readback = NR }
-  END { exit !(tls && tls < build && build < smoke &&
+  /verify_index .* < / { check_preview = NR }
+  /oras manifest push "[$]repository@[$]index_digest"/ { publish = NR }
+  /oras manifest fetch "[$]repository@[$]index_digest"/ { readback = NR }
+  /cmp .*registry[.]json/ { compare = NR }
+  /imagetools create --tag|--tag |--push[[:space:]]*\\|[$]repository:[$]RELEASE_TAG/ { tag_write = NR }
+  END { exit !(tls && tls < build && build < push && push < smoke &&
                smoke < upload && upload < verify_source &&
-               verify_source < preview && preview < publish && publish < readback) }
+               verify_source < preview && preview < check_preview && check_preview < publish &&
+               publish < readback && readback < compare && !tag_write) }
 ' "$control_workflow" || fail 'control image publication must validate and read back the tested indexes'
 pass 'control image indexes are qualified by digest before publication'
 gh_installer="$REPOSITORY_ROOT/scripts/install-pinned-gh.sh"
