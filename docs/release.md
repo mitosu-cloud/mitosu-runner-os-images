@@ -26,6 +26,8 @@ The runtime-pack scripts implement the byte-level contract consumed by
 
 - `manifest.json` is validated against
   `schemas/runtime-pack.schema.json` before signing;
+- `manifest.ml-dsa-87.sig` is a 4,627-byte ML-DSA-87 signature over
+  `mitosu-runtime-pack-manifest-v1`, a zero byte, and the exact manifest bytes.
 - `manifest.sig` is the lowercase-hex Ed25519 signature over the exact
   `manifest.json` bytes, without prehashing or JSON reformatting;
 - every bundled artifact has a measured size, SHA-256, portable path, and
@@ -60,6 +62,10 @@ compressed size and compressed SHA-256. Build with `--compression zstd` in
 payloads only; verification checks both representations. Each release asset
 must be below GitHub's 2 GiB per-file limit.
 
+The protected control-image workflow builds only the OpenShell revision in `locks/openshell.json`. Keep this revision aligned with the daemon's fork pin. The workflow tests the gateway and sandbox authentication paths on both Linux architectures, pulls each image by digest, and verifies its platform, source label, entrypoint, non-root user, and exact staged executable bytes before running its version command. The workflow runs both components with networking disabled and a read-only filesystem. It records the tested digests with the source revision, release identifier, and architecture. The workflows push each architecture manifest by digest. The publisher validates both proposed indexes against the smoke-test records before pushing either index by digest. It then fetches each index and compares its exact bytes before issuing the release report. The input and report field `release_tag` identify the report. Pull the images using its `index_reference` values.
+
+After verifying the release report and its image attestations, place the report JSON under `release` in the lock. Pack signing matches the driver provenance and the report's source revision to `source_revision`, then compares both OCI references to the corresponding reported index digests. Supply this revision with `--openshell-source-revision` when assembling the pack. The daemon checks the signed revision before accepting the pack or reopening it from its cache. Set `release` to `null` when selecting a new source revision. Signing resumes once the matching report is reviewed.
+
 Production OpenShell packs must also contain
 `openshell_driver_vm_provenance`. Protected validation requires provenance
 schema 2, a clean source commit shared by the driver and its source-sensitive
@@ -70,6 +76,27 @@ that the embedded supervisor and sandbox versions identify the same source
 commit. The supervisor must also contain the driver's
 `--parent-liveness-stdin` contract. Reused or merely asserted embedded bytes are
 rejected before the signing key is injected.
+
+Set the protected workflow's `target_os` to `macos` for an Apple Silicon
+candidate. The pack must carry the ARM64 OpenShell driver with the macOS
+embedded libraries, the native libkrun VM host and libraries, the scoped
+sync binding, and both attested ARM64 workload rootfs images and their
+bindings. Sign the native executables before assembling the pack so the
+bindings identify the final bytes. Before the release signing job can run,
+an Apple Silicon verifier checks the staged archive against both approved
+hashes without running its payloads.
+It requires a valid Tlaloc Developer ID Application signature and the
+Hypervisor entitlement on both VM executables. The native job also reads the
+packaged Node and Python ext4 filesystems using read-only `debugfs`. It
+compares each guest's image marker with the attestation and checks the exact
+runner executable against the ARM64 hybrid-transport lock. The job
+authenticates the rootfs bytes before inspection and never mounts the image
+or runs guest code. Run `python3 scripts/verify-runner-images.py
+verify-macos-rootfs /path/to/pack` with `zstd` and `debugfs` on PATH to
+perform the same filesystem qualification during assembly. The Linux release path keeps
+the existing independent archive approval and provenance checks. The signer
+uses one private copy of the approved manifest for both detached signatures
+on either platform.
 
 The agent authenticates transport bytes before bounded in-process expansion,
 then verifies expanded bytes before atomic publication. Its storage admission
@@ -94,13 +121,15 @@ branch. The current single-maintainer environment requires `edhemphill` and
 allows self-review; after a second trusted reviewer or team is added, prevent
 self-review to obtain a two-person release gate. Enable immutable releases in the repository
 settings so published tags and assets cannot be changed or deleted. The
-workflow checks that setting before it accepts a candidate. Add this environment
-secret:
+workflow checks that setting before it accepts a candidate. Provision both signing secrets in the protected environment.
 
 - environment secret `MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM`, containing one
   persistent Ed25519 private key in PEM form.
+- environment secret `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`, containing the independently generated ML-DSA-87 private key in PEM form.
 
-The corresponding raw 32-byte public key is checked in as 64 lowercase
+The signing and publication hosts require OpenSSL with ML-DSA-87 support. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` in both jobs to the base64-encoded DER SubjectPublicKeyInfo of the approved ML-DSA-87 public key. Provision that public key in the consuming daemon build.
+
+The raw 32-byte Ed25519 public key is checked in as 64 lowercase
 hexadecimal characters at `release/runtime-pack-ed25519-public-key.hex`. Changing
 the trust pin therefore requires source review and a new exact source revision;
 an environment administrator cannot silently replace the private key and pin
@@ -121,13 +150,16 @@ Install that hexadecimal value at
 `release/runtime-pack-ed25519-public-key.hex` in the same reviewed change that
 introduces or rotates the environment secret.
 
-The private key is never committed, uploaded as an artifact, passed to the
-candidate-validation job, or used by the image publication job. The protected
-signing job writes it to a mode-`0600` temporary file, unsets the environment
-value, signs after all manifest bytes are final, checks the derived public key
-against the source-controlled public-key pin, and removes the file before
-packaging. Public outputs contain only `manifest.json`, `ed25519-public-key.hex`,
-`manifest.sig`, `release-handoff.json`, compressed payloads and `SHA256SUMS`.
+The protected signing job writes the keys to owner-only files in a
+private temporary directory outside the candidate and unsets the
+environment values. The signer requires regular mode-`0400` or
+mode-`0600` private key files owned by the signing user, each with
+one link. It validates artifacts against a private manifest snapshot,
+checks the approved manifest digest and both approved public keys,
+then signs the same manifest bytes with both keys. The signing job
+removes its temporary key directory before packaging. Public outputs
+contain only `manifest.json`, `ed25519-public-key.hex`,
+`manifest.sig`, `manifest.ml-dsa-87.sig`, `release-handoff.json`, compressed payloads and `SHA256SUMS`.
 
 Establishing or rotating the official key requires an application release
 decision because each deployed runtime-pack configuration pins both the public
@@ -146,9 +178,12 @@ The unsigned candidate is a tar archive whose only top-level directory is
 `pack/`. It can be produced from an assembled pack with:
 
 ```sh
-tar -C /path/to/parent -czf candidate.tar.gz pack
+COPYFILE_DISABLE=1 tar -C /path/to/parent -czf candidate.tar.gz pack
 sha256sum candidate.tar.gz
 ```
+
+On macOS, the environment setting keeps AppleDouble metadata entries out
+of the candidate while preserving the packaged bytes.
 
 Upload that archive to a **draft** release and pass its API asset URL to
 `.github/workflows/stage-runtime-pack-candidate.yml`,
@@ -177,19 +212,138 @@ mutable or local OCI references, missing `openshell_driver_vm`, missing
 OpenShell control images, and missing attested `ubuntu-26.04-node` or
 `ubuntu-26.04-python` images for the selected guest architecture.
 
-The protected job downloads the SHA-pinned candidate from its reviewed source,
-extracts and validates it without executing bundled artifacts, verifies OCI
-provenance, then injects the private key only into the subsequent signing step.
+The macOS ARM64 native verifier checks both the Node and Python ext4 images
+and their matching binding artifacts. Each binding must name the exact OCI
+image, guest architecture, marker digest, expanded rootfs digest and tool UID
+and GID used by the daemon. A candidate with a missing or mismatched binding
+stops before protected signing. Supply the binding as
+`runner_rootfs_<image-id>_aarch64_binding` alongside the corresponding disk.
+
+Before signing, verify the SLSA build provenance for each immutable image
+against its producer workflow. Workloads use the runner OS publication workflow.
+OpenShell control images use the control-image workflow in this repository or
+the runtime-image workflow in the OpenShell fork. Producers verify their own
+attestations against the workflow path and exact workflow revision before
+emitting a release report.
+
+The protected job checks SHA-256 and SHA-512 of the staged candidate archive.
+It verifies an independent ML-DSA-87 approval over those digests, the exact
+manifest bytes through SHA-512, the release tag, the source commit and the
+candidate staging run ID. This binds the approved OCI references and their
+workload attestations. The job validates the extracted pack and verifies OCI
+provenance before the signing step receives its private keys. The publisher
+verifies the same approval against the manifest in the signed bundle before
+attesting or uploading it.
 It signs and stages the exact signed manifest, signature, public handoff and
-compressed payloads. The final job rechecks the source-controlled trust pin,
-attests each release file, uploads a draft, independently downloads and compares
-all draft assets, then publishes and checks `isImmutable`. It verifies every
+compressed payloads. The final job authenticates the manifest with both approved
+public keys before validating the file inventory or decompressing artifacts.
+It regenerates the checksum list from its private copy, checks it against
+`SHA256SUMS`, and uses that same verified snapshot for attestation and
+upload. The handoff must name the approved release URL. The publisher
+checks upload receipts and the downloaded draft against the checksum
+digest established during verification, then publishes and checks
+`isImmutable`. It verifies every
 public asset again without GitHub credentials using bounded HTTPS-only GitHub
 asset redirects. Only a successful result removes the transient signed-output
-Actions artifact. Existing tags are refused; an interrupted
-draft is retained for inspection and is not silently overwritten. A public
+Actions artifact. The publisher refuses existing tags and drafts. After a
+failed publication it can remove only the draft ID created by that attempt. A public
 verification failure leaves the immutable release and failed workflow as
 evidence; it does not claim successful installation qualification.
+
+### Qualify the shared model workload
+
+For the Mac and Linux model matrix, assemble the macOS runtime pack with the
+published multi-platform workload index as the OCI reference. Before
+signing a macOS runtime pack, the protected job requires one distinct
+Linux ARM64 image and one Linux x86-64 image in each workload index. It
+reads both platform images by the approved index digest. The ARM64 marker
+must match the approved manifest hash. The x86-64 marker must match the
+approved workload profile and the ARM64 image's source revision and lock
+digest. Both runner binaries must match their platform's transport lock.
+The job inspects stopped containers. Linux runtime packs continue to
+verify their selected platform.
+
+The cloud model matrix obtains this exact index reference from the
+dual-signed manifest. Its Linux preflight compares the local image's
+marker with the signed ARM64 workload claims and compares its runner
+executable with the x86-64 binary in the runner lock.
+
+Use `scripts/verify-runtime-pack.sh --include-manifest` when a caller needs
+those authenticated workload claims. The receipt includes the manifest
+snapshot used for both signature checks.
+
+### Approve the locked runner image
+
+Prepare a proposed lock from the staged OCI archive and the reviewed source
+revision before publication:
+
+```sh
+python3 scripts/verify-runner-images.py inspect-candidate "$RUNNER_OCI_ARCHIVE" \
+  --source-revision "$RUNNER_SOURCE_SHA" > runner-candidate.json
+python3 scripts/verify-runner-images.py extract-archive-runner "$RUNNER_OCI_ARCHIVE" \
+  "$RUNNER_ARCH" ./runner-smoke --runner-lock runner-candidate.json
+./runner-smoke check-transport
+```
+
+Run the extraction and handshake on Linux for both `amd64` and `arm64` in
+isolated qualification environments. The handshakes must emit the transport
+profile in the proposed lock. Review the candidate and commit that exact
+lock as `locks/runner.json` before approving it.
+
+Use an offline ML-DSA-87 key distinct from both the runtime-pack signer and
+the candidate approval authority. After reviewing the immutable runner index
+and the transport checks on both architectures, sign the exact committed lock
+against the qualified OCI archive:
+
+```sh
+scripts/runner-lock-proof.sh sign locks/runner.json "$RUNNER_OCI_ARCHIVE" \
+  "$RUNNER_LOCK_PUBLIC_DER" "$RUNNER_LOCK_PRIVATE_PEM"
+```
+
+The command verifies the archive's index and both runner executable hashes
+before signing. Set `MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64` to the printed
+signature and `MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64` to the independently
+provisioned public DER in unwrapped base64. Both are public repository variables
+used by the protected signer and publisher. Keep the private key offline.
+
+On the authenticated OCI publishing host, supply those values as
+`RUNNER_LOCK_PROOF_B64` and `RUNNER_LOCK_PIN_B64`. Supply the public candidate
+approval and pack signing pins as `APPROVAL_PIN_B64` and `PACK_PIN_B64`.
+Run `scripts/publish-runner-image.sh "$RUNNER_OCI_ARCHIVE"` with Skopeo and
+the approved registry login. Save the digest-qualified reference it returns.
+The publisher writes only that reference and verifies both platform manifests
+after copying. A retry uses the same digest.
+
+The signer checks the packaged workload bytes against the verified lock. The
+publisher verifies the lock again and checks each signed workload reference
+against it. Any lock edit requires fresh approval.
+
+### Approve the exact runtime-pack candidate
+
+Provision the approval authority's public DER as unwrapped base64 in the
+repository variable `MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64`.
+The authority keeps its private key outside the workflow. The approval public
+key and the runtime-pack ML-DSA-87 public key must differ. The workflow verifies
+both pins using the existing ML-DSA-capable OpenSSL installation.
+
+Dispatch the workflow from the reviewed source revision. The workflow requires
+the requested source SHA to match its own revision before it checks out code.
+On the approval host, verify the reviewed source revision, staging run and
+image evidence. Extract the exact candidate archive locally with
+`scripts/extract-runtime-pack-candidate.py` and validate the extracted pack
+against that source with `scripts/validate-production-runtime-pack.sh`.
+Compute SHA-256 and SHA-512 from the same archive. Then sign:
+
+```sh
+scripts/runtime-pack-approval.sh sign "$SOURCE_SHA" "$RELEASE_TAG" \
+  "$CANDIDATE_RUN_ID" "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" \
+  "$EXTRACTED/pack/manifest.json" "$APPROVAL_PUBLIC_DER" "$APPROVAL_PRIVATE_PEM"
+```
+
+Pass the printed base64 as `approval_b64` in the release dispatch, together with
+the candidate's run ID and both digests. Keep the original approval for a retry
+with the same inputs. A different candidate, staging run, source or tag needs
+a new approval.
 
 ## Publication gates
 
@@ -201,8 +355,8 @@ The signed release job must stop unless all of the following are available:
 3. signed marker attestations for the selected Node and Python workload images;
 4. a checksum-pinned and executable `openshell_driver_vm` input for each host
    target;
-5. the protected Ed25519 environment secret, matching source-controlled public
-   key, required reviewers, and approved rotation plan; and
+5. the protected Ed25519 and ML-DSA-87 signing keys, their configured public pins,
+   an ML-DSA-87 candidate approval, and a separately signed runner image lock; and
 6. compressed GitHub Release asset delivery verified anonymously, or an
    installer-owned absolute directory for explicitly local installation.
 

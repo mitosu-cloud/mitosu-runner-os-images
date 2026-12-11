@@ -14,6 +14,12 @@
   ],
   "properties": {
     "schema_version": { "enum": [1, 2, 3] },
+    "openshell_source_revision": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "pack_id": {
       "type": "string",
       "minLength": 1,
@@ -35,6 +41,25 @@
     }
   },
   "allOf": [
+    {
+      "if": {"properties": {"artifacts": {"contains": {"properties": {"name": {"const": "openshell_driver_vm"}}}}}},
+      "then": {"properties": {"oci_images": {"contains": {"properties": {"name": {"const": "openshell_supervisor_image"}}}}}}
+    },
+    {
+      "if": {
+        "properties": {
+          "oci_images": {
+            "contains": {
+              "properties": {
+                "name": {"enum": ["openshell_supervisor_image", "openshell_sandbox_runtime_image"]}
+              }
+            }
+          }
+        }
+      },
+      "then": {"required": ["openshell_source_revision"], "properties": {"schema_version": {"enum": [2, 3]}}},
+      "else": {"not": {"required": ["openshell_source_revision"]}}
+    },
     {
       "if": {"properties": {"schema_version": {"enum": [1, 2]}}},
       "then": {"properties": {"artifacts": {"items": {"not": {"required": ["transport"]}}}}}
@@ -140,6 +165,7 @@
         "guest_target",
         "marker_sha256",
         "runner_protocol",
+        "runner_transport",
         "runner_source_digest",
         "tool_uid",
         "tool_gid",
@@ -170,6 +196,7 @@
         },
         "marker_sha256": { "$ref": "#/definitions/sha256" },
         "runner_protocol": { "const": "mitosu.runner.v1" },
+        "runner_transport": { "const": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" },
         "runner_source_digest": {
           "type": "string",
           "pattern": "^.+@sha256:[a-f0-9]{64}$"

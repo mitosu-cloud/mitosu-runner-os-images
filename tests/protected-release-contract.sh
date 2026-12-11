@@ -132,6 +132,7 @@ cat >"$staging/oci-images.json" <<EOF
       "guest_target": "linux_x86_64",
       "marker_sha256": "$(digest d)",
       "runner_protocol": "mitosu.runner.v1",
+      "runner_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
       "runner_source_digest": "ghcr.io/mitosu-cloud/mitosurunner@sha256:$(digest e)",
       "tool_uid": 1000,
       "tool_gid": 1000,
@@ -149,6 +150,7 @@ cat >"$staging/oci-images.json" <<EOF
       "guest_target": "linux_x86_64",
       "marker_sha256": "$(digest 1)",
       "runner_protocol": "mitosu.runner.v1",
+      "runner_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
       "runner_source_digest": "ghcr.io/mitosu-cloud/mitosurunner@sha256:$(digest e)",
       "tool_uid": 1000,
       "tool_gid": 1000,
@@ -165,11 +167,65 @@ pack="$staging/pack"
   --pack-id fixture-linux-x86_64 \
   --target-os linux \
   --target-arch x86_64 \
-  --oci-images "$staging/oci-images.json" \
+  --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false \
   >/dev/null
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null
+# Exercise the release gate with a private copy of its reviewed source inputs.
+qualified="$staging/qualified-source"
+mkdir -p "$qualified"
+cp -R "$REPOSITORY_ROOT/scripts" "$REPOSITORY_ROOT/schemas" "$REPOSITORY_ROOT/locks" "$qualified/"
+control_lock="$qualified/locks/openshell.json"
+write_control_lock() {
+  jq -n --arg revision "$1" --arg supervisor "$2" --arg sandbox "$3" \
+    '{source_revision:$revision,release:{source_revision:$revision,images:{supervisor:{index_digest:$supervisor},sandbox:{index_digest:$sandbox}}}}' >"$control_lock"
+}
+require_control_failure() {
+  if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >"$staging/control.log" 2>&1; then
+    fail "accepted $1"
+  fi
+  grep -F -- "$2" "$staging/control.log" >/dev/null || fail "unexpected failure for $1"
+}
+supervisor_digest="sha256:$(digest a)"
+sandbox_digest="sha256:$(digest b)"
+jq -n --arg revision "$source_commit" '{source_revision:$revision,release:null}' >"$control_lock"
+require_control_failure 'unpublished release' 'missing reviewed control image release'
+write_control_lock "$source_commit" "$supervisor_digest" "$sandbox_digest"
+jq '.release.source_revision = "2222222222222222222222222222222222222222"' "$control_lock" >"$staging/old-report.json"
+cp "$staging/old-report.json" "$control_lock"
+require_control_failure 'old release report' 'missing reviewed control image release'
+write_control_lock "$source_commit" "" ""
+require_control_failure 'unpublished control images' 'missing qualified supervisor image digest'
+write_control_lock "$(printf '%040d' 2)" "$supervisor_digest" "$sandbox_digest"
+require_control_failure 'different driver revision' 'differs from the qualified OpenShell source revision'
+write_control_lock "$source_commit" "$sandbox_digest" "$sandbox_digest"
+require_control_failure 'different supervisor image' 'differs from the qualified supervisor image'
+write_control_lock "$source_commit" "$supervisor_digest" "$supervisor_digest"
+require_control_failure 'different sandbox image' 'differs from the qualified sandbox image'
+write_control_lock "$source_commit" "$supervisor_digest" "$sandbox_digest"
+cp "$pack/manifest.json" "$staging/current-manifest.json"
+chmod u+w "$pack/manifest.json"
+jq '.openshell_source_revision = "2222222222222222222222222222222222222222"' "$staging/current-manifest.json" >"$pack/manifest.json"
+require_control_failure 'different manifest revision' 'signed control image revision must match'
+cp "$staging/current-manifest.json" "$pack/manifest.json"
+chmod 0444 "$pack/manifest.json"
+pass 'production packs require the reviewed driver revision and both exact control images'
+gate_lock="$qualified/locks/runner.json"
+jq '.verified_transport = null' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null 2>&1; then
+  fail 'unqualified runner digest accepted'
+fi
+jq --arg profile "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" --arg digest "sha256:$(digest f)" \
+  '.verified_transport = $profile | .index_digest = $digest' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null 2>&1; then
+  fail 'workload from a different runner digest accepted'
+fi
+jq --arg digest "sha256:$(digest e)" '.index_digest = $digest' "$gate_lock" >"$staging/test-lock.json"
+cp "$staging/test-lock.json" "$gate_lock"
+pass 'production requires the exact dual-architecture qualified runner digest'
+"$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null
 [[ $(jq -r '.schema_version' "$pack/manifest.json") == 2 ]] ||
   fail 'production assembler did not select schema version 2'
 [[ $(jq '[.oci_images[] | select(.attestation != null)] | length' "$pack/manifest.json") == 2 ]] ||
@@ -178,22 +234,134 @@ pass 'production pack assembly validates OpenShell and attested Node/Python inpu
 compressed_pack="$staging/compressed-production"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$compressed_pack" --pack-id fixture-compressed-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --compression zstd \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false >/dev/null
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$compressed_pack" --github-release >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" --github-release >/dev/null 2>&1; then
+"$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$compressed_pack" --github-release >/dev/null
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" --github-release >/dev/null 2>&1; then
   fail 'GitHub Release validator accepted uncompressed source paths'
 fi
 pass 'production GitHub packs require compressed flat assets and preserve workload attestations'
 
+mac_pack="$staging/macos-production"
+python3 - "$staging" "$mac_pack" <<'PYTHON'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+fixture, pack = map(Path, sys.argv[1:])
+pack.mkdir()
+embedded = fixture / "embedded-runtime"
+provenance = json.loads((fixture / "openshell-driver-vm-provenance.json").read_text())
+manifest = json.loads((fixture / "current-manifest.json").read_text())
+manifest.update(pack_id="fixture-macos-aarch64", target_os="macos", target_arch="aarch64", artifacts=[])
+
+macho = bytes.fromhex("cffaedfe0c0000010000000002000000") + b"\0" * 16
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def write(name, data, executable=False):
+    path = pack / name
+    path.write_bytes(data)
+    path.chmod(0o555 if executable else 0o444)
+    manifest["artifacts"].append({
+        "name": name, "path": name, "size": len(data), "sha256": digest(data), "executable": executable,
+    })
+
+def write_json(name, value):
+    write(name, json.dumps(value).encode())
+
+driver_payload = macho + b"0.1.0+g111111111"
+libraries = {"libkrun.so": "libkrun.dylib", "libkrunfw.so.5": "libkrunfw.5.dylib"}
+for item in provenance["embedded_runtime"]["artifacts"]:
+    original = item["name"].removesuffix(".zst")
+    expanded = (embedded / original).read_bytes()
+    if original in libraries:
+        item["name"] = libraries[original] + ".zst"
+        expanded = macho + expanded
+    compressed = subprocess.check_output(["zstd", "--quiet", "--stdout"], input=expanded)
+    item.update(compressed_bytes=len(compressed), compressed_sha256=digest(compressed),
+                expanded_bytes=len(expanded), expanded_sha256=digest(expanded))
+    driver_payload += compressed
+provenance.update(driver_sha256=digest(driver_payload), driver_bytes=len(driver_payload))
+write("openshell_driver_vm", driver_payload, True)
+write_json("openshell_driver_vm_provenance", provenance)
+host, libkrun = macho + b"host", macho + b"library"
+write("runner_vm_host", host, True)
+write("libkrun", libkrun)
+write("libkrunfw", macho + b"firmware")
+write_json("libkrun_runtime_binding", {
+    "scoped_sync_abi": 1,
+    "stage_isolation_abi": 1,
+    "dirty_object_limit_per_writable_device": 128,
+    "worker_sha256": digest(host),
+    "library_sha256": digest(libkrun),
+})
+for image in manifest["oci_images"]:
+    if not image.get("attestation"):
+        continue
+    record = image["attestation"]
+    image["name"] = image["name"].replace("x86_64", "aarch64")
+    record["guest_target"] = "linux_aarch64"
+    name = f"runner_rootfs_{record['image_id']}_aarch64"
+    rootfs = name.encode()
+    write(name, rootfs)
+    write_json(name + "_binding", {
+        "schema_version": 1,
+        "guest_arch": "aarch64",
+        "image_reference": image["reference"],
+        "rootfs_sha256": digest(rootfs),
+        **{key: record[key] for key in ("marker_sha256", "tool_uid", "tool_gid")},
+    })
+(pack / "manifest.json").write_text(json.dumps(manifest))
+PYTHON
+mac_validator="$qualified/scripts/validate-production-runtime-pack.sh"
+"$mac_validator" --pack-dir "$mac_pack" --target-os macos >/dev/null
+if "$mac_validator" --pack-dir "$mac_pack" >"$staging/mac-target.log" 2>&1; then
+  fail 'macOS package bypassed the explicit release platform'
+fi
+grep -Fq 'candidate platform differs' "$staging/mac-target.log" ||
+  fail 'the platform mismatch did not stop validation'
+pass 'macOS validates both VM modes and requires its own release target'
+
+mac_compressed="$staging/macos-github"
+mac_artifacts=()
+while IFS=$'\t' read -r name path executable; do
+  mac_artifacts+=(--artifact "$name" "$mac_pack/$path" "$path" "$executable")
+done < <(jq -r '.artifacts[] | [.name, .path, .executable] | @tsv' "$mac_pack/manifest.json")
+jq '.oci_images' "$mac_pack/manifest.json" >"$staging/macos-images.json"
+"$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
+  --output "$mac_compressed" --pack-id fixture-github-macos-aarch64 \
+  --target-os macos --target-arch aarch64 --openshell-source-revision "$source_commit" \
+  --oci-images "$staging/macos-images.json" --compression zstd "${mac_artifacts[@]}" >/dev/null
+"$mac_validator" --pack-dir "$mac_compressed" --target-os macos --github-release >/dev/null
+pass 'macOS release proof covers the compressed artifact bytes'
+
+cp "$mac_pack/manifest.json" "$staging/mac-manifest.json"
+darwin_binding=libkrun_runtime_binding
+cp "$mac_pack/$darwin_binding" "$staging/darwin-binding.json"
+chmod u+w "$mac_pack/$darwin_binding"
+jq '.worker_sha256 = ("f" * 64)' "$staging/darwin-binding.json" >"$mac_pack/$darwin_binding"
+jq --arg name "$darwin_binding" --arg digest "$(sha256_file "$mac_pack/$darwin_binding")" \
+  --argjson size "$(wc -c <"$mac_pack/$darwin_binding")" '
+    (.artifacts[] | select(.name == $name)) |= (.sha256 = $digest | .size = $size)
+  ' "$staging/mac-manifest.json" > "$mac_pack/manifest.json"
+if "$mac_validator" --pack-dir "$mac_pack" --target-os macos >"$staging/mac-binding.log" 2>&1; then
+  fail 'macOS pack accepted a binding for different VM worker bytes'
+fi
+grep -Fq 'libkrun runtime binding differs' "$staging/mac-binding.log" ||
+  fail 'native VM binding rejection failed for an unrelated reason'
+pass 'macOS native VM binding must name the actual packaged host'
+
 missing_provenance_pack="$staging/missing-provenance"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$missing_provenance_pack" --pack-id fixture-missing-provenance-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+if "$qualified/scripts/validate-production-runtime-pack.sh" \
     --pack-dir "$missing_provenance_pack" >/dev/null 2>&1; then
   fail 'production validator accepted a driver without embedded-runtime provenance'
 fi
@@ -203,10 +371,10 @@ jq '.embedded_runtime.source_commit = "2222222222222222222222222222222222222222"
 stale_provenance_pack="$staging/stale-provenance-pack"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$stale_provenance_pack" --pack-id fixture-stale-provenance-linux-x86_64 \
-  --target-os linux --target-arch x86_64 --oci-images "$staging/oci-images.json" \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$stale_provenance" bin/openshell-driver-vm-provenance.json false >/dev/null
-if "$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+if "$qualified/scripts/validate-production-runtime-pack.sh" \
     --pack-dir "$stale_provenance_pack" >/dev/null 2>&1; then
   fail 'production validator accepted a mismatched embedded-runtime source commit'
 fi
@@ -221,10 +389,10 @@ fi
 rm -- "$pack/extra.txt"
 pass 'candidate verifier rejects undeclared pack files'
 
-tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
 "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" \
   "$staging/candidate.tar.gz" "$staging/extracted"
-"$REPOSITORY_ROOT/scripts/validate-production-runtime-pack.sh" \
+"$qualified/scripts/validate-production-runtime-pack.sh" \
   --pack-dir "$staging/extracted/pack" >/dev/null
 [[ -x $staging/extracted/pack/bin/openshell-driver-vm ]] ||
   fail 'candidate extraction lost the driver executable bit'
@@ -234,7 +402,7 @@ mkdir -p "$staging/unsafe/pack"
 chmod 0700 "$staging/unsafe" "$staging/unsafe/pack"
 cp -- "$pack/manifest.json" "$staging/unsafe/pack/manifest.json"
 ln -s /etc/passwd "$staging/unsafe/pack/escape"
-tar -C "$staging/unsafe" -czf "$staging/unsafe.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging/unsafe" -czf "$staging/unsafe.tar.gz" pack
 if "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" \
     "$staging/unsafe.tar.gz" "$staging/unsafe-extracted" \
     >"$staging/unsafe.stdout" 2>"$staging/unsafe.stderr"; then
@@ -266,6 +434,9 @@ fi
 pass 'draft candidate staging authenticates only exact same-repository GitHub asset URLs'
 
 
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der"
+openssl genpkey -algorithm ML-DSA-87 -out "$staging/pq.pem"
+openssl pkey -in "$staging/pq.pem" -pubout -outform DER -out "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
 openssl genpkey -algorithm ED25519 -out "$staging/pages-signing-key.pem" 2>/dev/null
 prior_pack="$staging/prior-pack"
 current_pack="$staging/current-pack"
@@ -279,22 +450,36 @@ for pages_pack_id in pages-prior-linux-x86_64 pages-current-linux-x86_64; do
     --pack-id "$pages_pack_id" \
     --target-os linux \
     --target-arch x86_64 \
-    --oci-images "$staging/oci-images.json" \
+    --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
     --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
     >/dev/null
-  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
-    --pack-dir "$pages_pack" \
-    --private-key "$staging/pages-signing-key.pem" \
-    --source "https://mitosu-cloud.github.io/mitosu-runner-os-images/runtime-packs/$pages_pack_id/" \
-    >/dev/null
+  signing=(
+    --pack-dir "$pages_pack"
+    --private-key "$staging/pages-signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem"
+    --source "https://mitosu-cloud.github.io/mitosu-runner-os-images/runtime-packs/$pages_pack_id/"
+  )
+  if [[ $pages_pack == "$current_pack" ]]; then
+    if "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${signing[@]}" \
+        --approved-manifest-sha512 "$(printf '%0128d' 0)" >"$staging/wrong-digest.log" 2>&1; then
+      fail 'protected signing accepted an unapproved manifest digest'
+    fi
+    grep -Fq 'manifest does not match the approved SHA-512 digest' "$staging/wrong-digest.log" ||
+      fail 'signing rejected the manifest for an unrelated reason'
+    [[ ! -e $pages_pack/manifest.sig && ! -e $pages_pack/manifest.ml-dsa-87.sig ]] ||
+      fail 'signing left an output for an unapproved manifest digest'
+    approved=$(openssl dgst -sha512 -r "$pages_pack/manifest.json")
+    signing+=(--approved-manifest-sha512 "${approved%% *}")
+  fi
+  "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${signing[@]}" >/dev/null
 done
+pass 'protected signing uses the approved manifest bytes for both signatures'
 pages_public_key=$(tr -d '[:space:]' < "$current_pack/ed25519-public-key.hex")
 prior_release_name=runtime-pack-pages-prior-linux-x86_64
 prior_release_dir="$staging/prior-releases/$prior_release_name"
 prior_archive_root="$staging/prior-archive-root"
 mkdir -p "$prior_release_dir" "$prior_archive_root"
 cp -a -- "$prior_pack" "$prior_archive_root/pack"
-tar -C "$prior_archive_root" -czf "$prior_release_dir/$prior_release_name.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$prior_archive_root" -czf "$prior_release_dir/$prior_release_name.tar.gz" pack
 printf '%s  %s\n' \
   "$(sha256_file "$prior_release_dir/$prior_release_name.tar.gz")" \
   "$prior_release_name.tar.gz" > "$prior_release_dir/SHA256SUMS"
@@ -311,9 +496,95 @@ pages_site="$staging/pages-site"
 pass 'Pages staging preserves prior signed packs beside the current release'
 
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
+awk '
+  /runner-lock-proof.sh verify/ && !signing { runner_lock = NR }
+  /verify-runtime-image-provenance.sh/ { provenance = NR }
+  /verify-runner-images.py verify-pack[[:space:]]/ { contents = NR }
+  /name: Revalidate, sign, and stage/ { signing = NR }
+  END { exit !(runner_lock > 0 && provenance > runner_lock && contents > provenance && signing > contents) }
+' "$workflow" || fail 'protected signing must verify provenance and packaged runner bytes'
+mkdir -m 0700 "$staging/provenance-bin" "$staging/provenance-fixture"
+cat >"$staging/provenance-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 9 && $1 == attestation && $2 == verify ]]
+[[ $4 == --repo && $6 == --signer-workflow && $8 == --predicate-type ]]
+[[ $9 == https://slsa.dev/provenance/v1 ]]
+[[ $7 == "$5/.github/workflows/"* ]]
+printf '%s %s\n' "$3" "$7" >> "$FIXTURE_PROVENANCE_CALLS"
+case "$3" in
+  oci://ghcr.io/mitosu-cloud/runner-os@*)
+    [[ $7 == mitosu-cloud/mitosu-runner-os-images/.github/workflows/self-hosted-publish.yml ]]
+    ;;
+  oci://ghcr.io/mitosu-cloud/openshell-supervisor@*)
+    [[ $7 == mitosu-cloud/mitosu-runner-os-images/.github/workflows/openshell-control-images.yml ]]
+    ;;
+  oci://ghcr.io/mitosu-cloud/openshell-sandbox@*)
+    [[ $7 == mitosu-cloud/openshell/.github/workflows/mitosu-runtime-images.yml ]]
+    ;;
+  *) exit 1 ;;
+esac
+[[ ${FIXTURE_PROVENANCE_ALLOWED:-true} == true ]]
+EOF
+chmod 0700 "$staging/provenance-bin/gh"
+fixture_provenance_calls="$staging/provenance-calls"
+provenance_manifest="$staging/provenance-fixture/manifest.json"
+digest=$(printf '%064d' 1)
+jq -n --arg digest "$digest" '
+  {oci_images: (["runner-os", "openshell-supervisor", "openshell-sandbox"]
+    | map({reference: ("ghcr.io/mitosu-cloud/" + . + "@sha256:" + $digest)}))}
+' > "$provenance_manifest"
+run_provenance_fixture() {
+  PATH="$staging/provenance-bin:$PATH" FIXTURE_PROVENANCE_CALLS="$fixture_provenance_calls" \
+    "$REPOSITORY_ROOT/scripts/verify-runtime-image-provenance.sh" "$staging/provenance-fixture"
+}
+run_provenance_fixture || fail 'approved producer provenance was rejected'
+[[ $(wc -l < "$fixture_provenance_calls") -eq 4 ]] ||
+  fail 'producer provenance verification did not check each image and the alternate control workflow'
+if FIXTURE_PROVENANCE_ALLOWED=false run_provenance_fixture; then
+  fail 'runtime image provenance verification tolerated a rejected producer'
+fi
+cp "$provenance_manifest" "$staging/provenance-original.json"
+for ref in 'ghcr.io/mitosu-cloud/runner-os:latest' \
+           "ghcr.io/mitosu-cloud/other@sha256:$digest"; do
+  jq -n --arg ref "$ref" '{oci_images: [{reference: $ref}]}' > "$provenance_manifest"
+  if run_provenance_fixture >/dev/null 2>&1; then
+    fail 'runtime image provenance verification accepted a mutable or unrecognized image'
+  fi
+done
+jq '.oci_images += [{reference: null}]' "$staging/provenance-original.json" > "$provenance_manifest"
+if run_provenance_fixture >/dev/null 2>&1; then
+  fail 'runtime image provenance verification ignored an invalid image reference'
+fi
+pass 'runtime image provenance is restricted to the approved producer workflows'
+
 stage_workflow="$REPOSITORY_ROOT/.github/workflows/stage-runtime-pack-candidate.yml"
 publish_workflow="$REPOSITORY_ROOT/.github/workflows/self-hosted-publish.yml"
 control_workflow="$REPOSITORY_ROOT/.github/workflows/openshell-control-images.yml"
+awk '
+  /bash scripts\/verify-runtime-control-tls[.]sh/ { tls = NR }
+  /name: Build exact runtime binaries/ { build = NR }
+  /--output "type=image,name=[$]repository,push=true,push-by-digest=true,name-canonical=true"/ { push = NR }
+  /name: Smoke-test exact architecture digests/ { smoke = NR; testing = 1 }
+  /name: Upload smoke-tested digests/ { upload = NR; testing = 0 }
+  testing && /docker pull / { pull = NR }
+  testing && /[.]Config[.]Entrypoint == / { entrypoint = NR }
+  testing && /docker cp .* cmp / { compare_binary = NR }
+  testing && /docker run --rm --pull=never --network=none --read-only --cap-drop ALL/ { execute = NR }
+  /[.]source_revision == [$]source_revision/ { verify_source = NR }
+  /imagetools create --dry-run/ { preview = NR }
+  /verify_index .* < / { check_preview = NR }
+  /oras manifest push "[$]repository@[$]index_digest"/ { publish = NR }
+  /oras manifest fetch "[$]repository@[$]index_digest"/ { readback = NR }
+  /cmp .*registry[.]json/ { compare = NR }
+  /imagetools create --tag|--tag |--push[[:space:]]*\\|[$]repository:[$]RELEASE_TAG/ { tag_write = NR }
+  END { exit !(tls && tls < build && build < push && push < smoke &&
+               smoke < pull && pull < entrypoint && entrypoint < compare_binary &&
+               compare_binary < execute && execute < upload && upload < verify_source &&
+               verify_source < preview && preview < check_preview && check_preview < publish &&
+               publish < readback && readback < compare && !tag_write) }
+' "$control_workflow" || fail 'control images must verify executable bytes before running and read back the tested indexes'
+pass 'control image indexes are qualified by digest before publication'
 gh_installer="$REPOSITORY_ROOT/scripts/install-pinned-gh.sh"
 release_uploader="$REPOSITORY_ROOT/scripts/upload-runtime-pack-release.sh"
 release_public_key="$REPOSITORY_ROOT/release/runtime-pack-ed25519-public-key.hex"
@@ -332,6 +603,18 @@ grep -Fq -- '--json isImmutable' "$workflow" ||
   fail 'runtime-pack workflow does not verify its published release is immutable'
 grep -Fq 'needs: [validate-candidate, sign-runtime-pack]' "$workflow" ||
   fail 'release publication is not ordered after validation and protected signing'
+grep -Fq 'needs: [validate-candidate, verify-darwin-runtime]' "$workflow" ||
+  fail 'protected signing does not depend on the native verification job'
+grep -Fq "inputs.target_os == 'macos' && needs.verify-darwin-runtime.result == 'success'" "$workflow" ||
+  fail 'macOS packs may reach signing without successful native verification'
+grep -Fq 'native-runtime-source/pack" --verify-darwin-signatures' "$workflow" ||
+  fail 'native verification does not check signatures on the packaged executables'
+awk '
+  /^  verify-darwin-runtime:/ { native = NR }
+  /verify-runner-images.py verify-macos-rootfs/ { rootfs = NR }
+  /^  sign-runtime-pack:/ { sign = NR }
+  END { exit !(native > 0 && rootfs > native && sign > rootfs) }
+' "$workflow" || fail 'protected signing requires inspection of the actual macOS guest filesystems'
 grep -Fq -- '--draft=false' "$workflow" ||
   fail 'release is not finalized after draft byte verification'
 grep -Fq 'scripts/fetch-runtime-pack-release.py' "$workflow" ||
@@ -340,8 +623,68 @@ grep -Fq 'scripts/upload-runtime-pack-release.sh' "$workflow" ||
   fail 'runtime-pack publication does not use the reviewed sequential uploader'
 grep -Fq 'timeout-minutes: 180' "$workflow" ||
   fail 'runtime-pack publisher cannot accommodate measured release-upload throughput'
+grep -Fq 'Release checksums differ from the verified pack.' "$workflow" ||
+  fail 'runtime-pack publication does not regenerate checksums from the verified pack'
+if grep -Fq 'sha256sum --check --strict SHA256SUMS' "$workflow"; then
+  fail 'runtime-pack publication trusts file names from downloaded checksums'
+fi
+# shellcheck disable=SC2016
+grep -Fq 'subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS' "$workflow" ||
+  fail 'runtime-pack attestation does not use the verified snapshot'
+awk '
+  /upload-runtime-pack-release.sh --verify "\$draft_assets" "\$CHECKSUMS_SHA256"/ { verified = NR }
+  /--draft=false/ { publish = NR }
+  END { exit !(verified > 0 && verified < publish) }
+' "$workflow" || fail 'draft publication does not verify the approved checksum inventory'
+
+published="$staging/publish-fixture"
+mkdir -m 0700 "$published"
+printf 'verified manifest\n' > "$published/manifest.json"
+printf 'verified payload\n' > "$published/payload.zst"
+write_publish_checksums() {
+  (
+    cd "$published"
+    for name in manifest.json payload.zst; do
+      printf '%s  %s\n' "$(sha256_file "$name")" "$name"
+    done
+  ) > "$published/SHA256SUMS"
+}
+write_publish_checksums
+publish_digest=$(sha256_file "$published/SHA256SUMS")
+"$release_uploader" --verify "$published" "$publish_digest"
+printf 'changed payload\n' > "$published/payload.zst"
+if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-payload.log" 2>&1; then
+  fail 'publication accepted changed asset bytes'
+fi
+grep -Fq 'release assets differ from the approved checksum inventory' "$staging/changed-payload.log"
+write_publish_checksums
+if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-checksums.log" 2>&1; then
+  fail 'publication accepted a refreshed checksum list for changed bytes'
+fi
+grep -Fq 'SHA256SUMS differs from the approved digest' "$staging/changed-checksums.log"
+pass 'runtime-pack publication binds the draft inventory and assets to the approved snapshot'
+
 grep -Fq 'Remove incomplete draft after publication failure' "$workflow" ||
   fail 'runtime-pack publication does not clean failed draft releases'
+# shellcheck disable=SC2016
+grep -Fq 'steps.publish.outputs.created_release_id !=' "$workflow" ||
+  fail 'runtime-pack publication may clean a draft it did not create'
+# shellcheck disable=SC2016
+grep -Fq '"$release_id" == "$CREATED_RELEASE_ID" && "$is_draft" == true' "$workflow" ||
+  fail 'draft cleanup is not restricted to its recorded ID'
+# Keep the workflow's immutable revision expression literal.
+# shellcheck disable=SC2016
+grep -Fq 'WORKFLOW_SHA: ${{ github.workflow_sha }}' "$workflow" ||
+  fail 'approval verification may run source from a different revision than the workflow'
+# shellcheck disable=SC2016
+grep -Fq 'test "$SOURCE_SHA" = "$WORKFLOW_SHA"' "$workflow" ||
+  fail 'protected runtime-pack release does not bind source to the dispatched workflow'
+grep -Fq 'approval_b64:' "$workflow" ||
+  fail 'protected runtime-pack release accepts an unsigned approval request'
+[[ $(grep -Fc 'scripts/runtime-pack-approval.sh verify' "$workflow") -eq 2 ]] ||
+  fail 'runtime-pack signing and publication do not both verify approval'
+[[ $(grep -Fc 'sha512sum --check --strict' "$workflow") -eq 2 ]] ||
+  fail 'runtime-pack signing does not check the approved archive SHA-512'
 grep -Fq 'candidate_run_id:' "$workflow" ||
   fail 'runtime-pack release does not require an immutable staging run ID'
 grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
@@ -351,7 +694,7 @@ grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
 grep -Fq 'run-id: ${{ inputs.candidate_run_id }}' "$workflow" ||
   fail 'runtime-pack release does not download from the exact staging run'
 [[ $(grep -Fc 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093' \
-  "$workflow") -eq 2 ]] || fail 'runtime-pack release does not pin both artifact downloads'
+  "$workflow") -eq 3 ]] || fail 'runtime-pack release does not pin all artifact downloads'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 2 ]] ||
   fail 'runtime-pack validation and signing must use the dedicated ARM64 release lane'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]' "$workflow") -eq 1 ]] ||
@@ -442,8 +785,8 @@ grep -Fq 'push-to-registry: true' "$publish_workflow" ||
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
 [[ $(grep -Fc 'HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}' \
-  "$publish_workflow") -eq 3 ]] ||
-  fail 'provenance credential setup, use, and cleanup do not share the isolated home'
+  "$publish_workflow") -eq 4 ]] ||
+  fail 'provenance credential setup, use, verification and cleanup do not share the isolated home'
 # The workflow shell variable must remain literal here.
 # shellcheck disable=SC2016
 grep -Fq 'rm -f -- "$HOME/.docker/config.json"' "$publish_workflow" ||
@@ -451,8 +794,25 @@ grep -Fq 'rm -f -- "$HOME/.docker/config.json"' "$publish_workflow" ||
 if grep -Fq 'MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM' "$publish_workflow"; then
   fail 'image publication job references the runtime-pack signing key'
 fi
-grep -Fq 'RUSTFLAGS="-C relocation-model=static"' "$control_workflow" ||
-  fail 'OpenShell sandbox is not forced to a launchable static MUSL executable'
+# Match the Bash variables in the workflow literally.
+# shellcheck disable=SC2016
+{
+  [[ $(grep -Fc './scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock"' "$workflow") -eq 2 ]] ||
+    fail 'the release signer and publisher must both authenticate the runner lock'
+  grep -Fq 'verify-pack "$pack" --runner-lock "$runner_lock"' "$workflow" ||
+    fail 'workload byte verification must use the authenticated runner lock'
+  grep -Fq 'verify-pack-runner-lock "$pack" --runner-lock "$runner_lock"' "$workflow" ||
+    fail 'release publication must check workloads against the authenticated runner lock'
+}
+pass 'both protected jobs use the independently authenticated runner lock'
+# shellcheck disable=SC2016
+grep -Fq 'readelf --program-headers --wide "$sandbox"' "$control_workflow" ||
+  fail 'OpenShell sandbox must inspect ELF program headers'
+# shellcheck disable=SC2016
+grep -Fq 'readelf --dynamic --wide "$sandbox"' "$control_workflow" ||
+  fail 'OpenShell sandbox must inspect dynamic dependencies'
+grep -Fq 'sandbox runtime depends on an ELF loader or shared library' "$control_workflow" ||
+  fail 'OpenShell sandbox must reject an ELF interpreter or shared library dependency'
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
 grep -Fq 'targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}' "$control_workflow" ||

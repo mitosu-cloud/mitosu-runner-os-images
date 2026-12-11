@@ -8,6 +8,8 @@ FROM ${BASE_IMAGE} AS common
 ARG BASE_IMAGE
 ARG COMMON_PACKAGES
 ARG UBUNTU_SNAPSHOT
+ARG UBUNTU_SUITES
+ARG UBUNTU_INRELEASE_SHA256
 ARG IMAGE_ID
 ARG TARGET_ARCH
 ARG RUNNER_SOURCE_DIGEST
@@ -20,15 +22,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC
 
 COPY images/ubuntu/ubuntu.sources.in /tmp/ubuntu.sources.in
+COPY images/ubuntu/install-locked-packages.sh /usr/local/libexec/mitosu-install-locked-packages
 COPY images/common/create-tool-user.sh /usr/local/libexec/mitosu-create-tool-user
 # Installing ca-certificates refreshes the trust store through its package trigger.
-RUN test -n "$UBUNTU_SNAPSHOT" \
-    && sed "s/@SNAPSHOT@/$UBUNTU_SNAPSHOT/g" /tmp/ubuntu.sources.in \
-       > /etc/apt/sources.list.d/ubuntu.sources \
+RUN --mount=type=secret,id=ubuntu_ca,mode=0444 test -n "$UBUNTU_SNAPSHOT" \
+    && test -n "$UBUNTU_SUITES" \
+    && test -n "$UBUNTU_INRELEASE_SHA256" \
+    && sed -e "s/@SNAPSHOT@/$UBUNTU_SNAPSHOT/g" -e "s/@SUITES@/$UBUNTU_SUITES/g" \
+       /tmp/ubuntu.sources.in > /etc/apt/sources.list.d/ubuntu.sources \
     && rm -f /tmp/ubuntu.sources.in \
-    && apt-get -o Acquire::https::Verify-Peer=false update \
-    && apt-get -o Acquire::https::Verify-Peer=false install \
-       --assume-yes --no-install-recommends $COMMON_PACKAGES \
+    && install -d -m 0755 /usr/share/mitosu \
+    && printf '%s\n' "$UBUNTU_INRELEASE_SHA256" > /usr/share/mitosu/ubuntu-inrelease.sha256 \
+    && /usr/local/libexec/mitosu-install-locked-packages $COMMON_PACKAGES \
     && ln -snf /usr/share/zoneinfo/Etc/UTC /etc/localtime \
     && printf 'Etc/UTC\n' > /etc/timezone \
     && /usr/local/libexec/mitosu-create-tool-user \
@@ -76,13 +81,13 @@ LABEL org.opencontainers.image.title="${IMAGE_ID}" \
       dev.mitosu.runner.digest="${RUNNER_SOURCE_DIGEST}" \
       dev.mitosu.lock.digest="${LOCK_DIGEST}"
 
+WORKDIR /workspace
 ENTRYPOINT ["/usr/local/bin/mitosurunner"]
 
 FROM common AS node
 
 ARG BASE_IMAGE
 ARG PROFILE_PACKAGES
-ARG TOOLCHAIN_URL
 ARG TOOLCHAIN_SHA256
 ARG IMAGE_ID
 ARG TARGET_ARCH
@@ -95,14 +100,12 @@ ARG CAPABILITIES_JSON
 ARG TOOLCHAINS_JSON
 
 USER 0:0
-RUN apt-get update \
-    && apt-get install --assume-yes --no-install-recommends $PROFILE_PACKAGES \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$TOOLCHAIN_URL" --output /tmp/node.tar.xz \
-    && printf '%s  %s\n' "$TOOLCHAIN_SHA256" /tmp/node.tar.xz | sha256sum --check --strict \
+RUN --mount=type=secret,id=ubuntu_ca,mode=0444 /usr/local/libexec/mitosu-install-locked-packages $PROFILE_PACKAGES \
+    && rm -f /usr/local/libexec/mitosu-install-locked-packages \
+    && printf '%s  %s\n' "$TOOLCHAIN_SHA256" /run/ubuntu-toolchains/node.tar.xz | sha256sum --check --strict \
     && tar --extract --xz --no-same-owner --no-same-permissions \
        --exclude='*/bin/corepack' --exclude='*/bin/npm' --exclude='*/bin/npx' \
-       --file /tmp/node.tar.xz --directory /usr/local --strip-components 1 \
+       --file /run/ubuntu-toolchains/node.tar.xz --directory /usr/local --strip-components 1 \
     && ln -s ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
@@ -155,9 +158,7 @@ FROM common AS python
 
 ARG BASE_IMAGE
 ARG PROFILE_PACKAGES
-ARG PYTHON_SOURCE_URL
 ARG PYTHON_SOURCE_SHA256
-ARG UV_URL
 ARG UV_SHA256
 ARG IMAGE_ID
 ARG TARGET_ARCH
@@ -170,24 +171,20 @@ ARG CAPABILITIES_JSON
 ARG TOOLCHAINS_JSON
 
 USER 0:0
-RUN apt-get update \
-    && apt-get install --assume-yes --no-install-recommends $PROFILE_PACKAGES \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$PYTHON_SOURCE_URL" --output /tmp/python.tar.xz \
-    && printf '%s  %s\n' "$PYTHON_SOURCE_SHA256" /tmp/python.tar.xz | sha256sum --check --strict \
+RUN --mount=type=secret,id=ubuntu_ca,mode=0444 /usr/local/libexec/mitosu-install-locked-packages $PROFILE_PACKAGES \
+    && rm -f /usr/local/libexec/mitosu-install-locked-packages \
+    && printf '%s  %s\n' "$PYTHON_SOURCE_SHA256" /run/ubuntu-toolchains/python.tar.xz | sha256sum --check --strict \
+    && printf '%s  %s\n' "$UV_SHA256" /run/ubuntu-toolchains/uv.tar.gz | sha256sum --check --strict \
     && mkdir /tmp/python-source \
-    && tar --extract --xz --no-same-owner --no-same-permissions --file /tmp/python.tar.xz --directory /tmp/python-source --strip-components 1 \
+    && tar --extract --xz --no-same-owner --no-same-permissions --file /run/ubuntu-toolchains/python.tar.xz --directory /tmp/python-source --strip-components 1 \
     && cd /tmp/python-source \
     && ./configure --prefix=/usr/local --with-ensurepip=install \
     && make -j2 \
     && make install \
     && cd / \
     && ln -sf python3.14 /usr/local/bin/python3 \
-    && curl --fail --location --proto '=https' --tlsv1.2 \
-       "$UV_URL" --output /tmp/uv.tar.gz \
-    && printf '%s  %s\n' "$UV_SHA256" /tmp/uv.tar.gz | sha256sum --check --strict \
     && mkdir /tmp/uv \
-    && tar --extract --gzip --no-same-owner --no-same-permissions --file /tmp/uv.tar.gz --directory /tmp/uv --strip-components 1 \
+    && tar --extract --gzip --no-same-owner --no-same-permissions --file /run/ubuntu-toolchains/uv.tar.gz --directory /tmp/uv --strip-components 1 \
     && install -m 0755 /tmp/uv/uv /tmp/uv/uvx /usr/local/bin/ \
     && test "$(python3 --version)" = 'Python 3.14.4' \
     && test "$(uv --version)" = 'uv 0.10.8' \

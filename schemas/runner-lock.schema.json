@@ -4,7 +4,7 @@
   "title": "Mitosu runner image input lock",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "status", "repository", "index_digest", "binary_path"],
+  "required": ["schema_version", "status", "repository", "index_digest", "binary_path", "verified_transport", "binary_sha256"],
   "properties": {
     "schema_version": { "const": 1 },
     "status": { "enum": ["pending", "locked"] },
@@ -18,13 +18,27 @@
         { "type": "null" }
       ]
     },
+    "verified_transport": { "enum": [null, "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"] },
+    "binary_sha256": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["amd64", "arm64"],
+      "properties": {
+        "amd64": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "arm64": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
     "binary_path": { "const": "/usr/local/bin/mitosurunner" }
   },
   "allOf": [
     {
       "if": { "properties": { "status": { "const": "locked" } } },
       "then": {
-        "properties": { "index_digest": { "type": "string" } }
+        "properties": {
+          "index_digest": { "type": "string" },
+          "verified_transport": { "type": "string" },
+          "binary_sha256": { "type": "object" }
+        }
       }
     }
   ]

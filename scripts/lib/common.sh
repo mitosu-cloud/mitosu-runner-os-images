@@ -56,8 +56,7 @@ mitosu_build_root() {
       ;;
   esac
 
-  requested=${requested%/}
-  printf '%s\n' "$requested"
+  printf '%s\n' "$normalized"
 }
 
 ensure_build_root() {

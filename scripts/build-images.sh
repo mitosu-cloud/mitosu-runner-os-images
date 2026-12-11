@@ -14,6 +14,41 @@ architecture=$(host_oci_architecture)
 profile=common
 runner_image=
 runner_source_digest=
+runner_archive=
+runner_stage=
+ubuntu_stage=
+
+cleanup() {
+  if [[ -n $runner_stage ]]; then
+    rm -rf -- "$runner_stage"
+  fi
+  if [[ -n $ubuntu_stage ]]; then
+    rm -rf -- "$ubuntu_stage"
+  fi
+}
+trap cleanup EXIT
+
+stage_toolchain() {
+  local url=$1 digest=$2 filename=$3
+  local cached downloaded actual
+
+  [[ $url =~ ^https:// && $digest =~ ^[0-9a-f]{64}$ ]] ||
+    die "invalid locked toolchain source for $filename"
+  cached="$toolchain_cache/$digest"
+  downloaded="$cached"
+  if [[ ! -f $cached ]]; then
+    downloaded="$ubuntu_stage/$filename"
+    curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+      --cacert "$ubuntu_ca_bundle" --retry 3 --retry-all-errors --retry-max-time 180 \
+      --connect-timeout 10 --max-time 90 --output "$downloaded" "$url"
+  fi
+  actual=$(sha256_file "$downloaded")
+  [[ $actual == "$digest" ]] || die "locked toolchain digest mismatch for $filename"
+  if [[ $downloaded != "$cached" ]]; then
+    mv -f -- "$downloaded" "$cached"
+  fi
+  install -m 0644 -- "$cached" "$ubuntu_stage/toolchains/$filename"
+}
 
 usage() {
   cat <<'EOF'
@@ -26,9 +61,11 @@ Options:
   --profile common|node|python
   --runner-image IMAGE             digest-pinned local or registry image
   --runner-source-digest REPO@DIGEST
+  --runner-archive PATH            verified local OCI archive for the locked runner
 
 When the checked-in runner lock is pending, both runner override options are
 required. Overrides are for local validation only and never modify the lock.
+The archive option requires a locked runner and is exclusive with overrides.
 EOF
 }
 
@@ -57,6 +94,12 @@ while (($# > 0)); do
     --runner-source-digest)
       (($# >= 2)) || die '--runner-source-digest requires a value'
       runner_source_digest=$2
+      shift 2
+      ;;
+    --runner-archive)
+      (($# >= 2)) || die '--runner-archive requires a value'
+      runner_archive=$2
+      [[ -n $runner_archive ]] || die '--runner-archive requires a value'
       shift 2
       ;;
     --help|-h)
@@ -100,6 +143,10 @@ absolute_lock="$REPOSITORY_ROOT/$lock_path"
   die "OS lock is not build-ready: $lock_path"
 
 runner_lock="$REPOSITORY_ROOT/locks/runner.json"
+if [[ -n $runner_archive && ( -n $runner_image || -n $runner_source_digest ) ]]; then
+  die '--runner-archive cannot be combined with runner overrides'
+fi
+runner_input=locked-registry
 if [[ -z $runner_image ]]; then
   [[ $(jq -r '.status' "$runner_lock") == locked ]] ||
     die 'runner lock is pending; supply an explicit local test override or publish and lock the runner image'
@@ -108,12 +155,21 @@ if [[ -z $runner_image ]]; then
 else
   [[ -n $runner_source_digest ]] ||
     die '--runner-source-digest is required with --runner-image'
+  runner_input=local-override
 fi
 
 [[ $runner_source_digest =~ ^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]] ||
   die 'runner source digest must be REPOSITORY@sha256:<64 lowercase hexadecimal characters>'
 if [[ ! $runner_image =~ @sha256:[a-f0-9]{64}$ && ! $runner_image =~ ^sha256:[a-f0-9]{64}$ ]]; then
   die 'runner image must be selected by immutable repository digest or local image ID'
+fi
+
+if [[ -n $runner_archive ]]; then
+  require_command python3
+  runner_stage=$(make_private_temp_dir archived-runner)
+  python3 "$SCRIPT_DIR/verify-runner-images.py" extract-archive-runner \
+    "$runner_archive" "$architecture" "$runner_stage/mitosurunner"
+  runner_input=locked-archive
 fi
 
 "$SCRIPT_DIR/verify-os-repositories.sh" \
@@ -191,6 +247,18 @@ if [[ $profile != common ]]; then
   esac
 fi
 
+if [[ -n $runner_archive ]]; then
+  run_podman build --arch "$architecture" --timestamp 0 \
+    --iidfile "$runner_stage/image.id" --file - "$runner_stage" <<'EOF'
+FROM scratch
+COPY mitosurunner /usr/local/bin/mitosurunner
+EOF
+  runner_image=$(<"$runner_stage/image.id")
+  runner_image=${runner_image#sha256:}
+  [[ $runner_image =~ ^[a-f0-9]{64}$ ]] || die 'invalid local runner image ID'
+  runner_image="sha256:$runner_image"
+fi
+
 build_arguments=(
   --arch "$architecture"
   --file "$containerfile"
@@ -216,17 +284,13 @@ fi
 case $profile in
   node)
     build_arguments+=(
-      --build-arg "TOOLCHAIN_URL=$toolchain_url"
       --build-arg "TOOLCHAIN_SHA256=$toolchain_sha256"
     )
     ;;
   python)
     build_arguments+=(
-      --build-arg "TOOLCHAIN_URL=$toolchain_url"
       --build-arg "TOOLCHAIN_SHA256=$toolchain_sha256"
-      --build-arg "PYTHON_SOURCE_URL=$python_source_url"
       --build-arg "PYTHON_SOURCE_SHA256=$python_source_sha256"
-      --build-arg "UV_URL=$uv_url"
       --build-arg "UV_SHA256=$uv_sha256"
     )
     ;;
@@ -234,14 +298,62 @@ esac
 
 case $family in
   ubuntu)
-    snapshot_url=$(jq -r '.package_repositories[0].metadata.amd64.url' "$absolute_lock")
-    ubuntu_snapshot=${snapshot_url#*snapshot.ubuntu.com/ubuntu/}
+    snapshot_url=$(jq -er --arg arch "$architecture" '.package_repositories[0].metadata[$arch].url' "$absolute_lock")
+    ubuntu_snapshot=${snapshot_url#https://snapshot.ubuntu.com/ubuntu/}
     ubuntu_snapshot=${ubuntu_snapshot%%/*}
     [[ $ubuntu_snapshot =~ ^[0-9]{8}T[0-9]{6}Z$ ]] ||
       die "could not resolve Ubuntu snapshot ID from lock: $snapshot_url"
+
+    ubuntu_suites=()
+    ubuntu_checksums=()
+    while IFS=$'\t' read -r suite url checksum; do
+      [[ $suite =~ ^[a-z0-9-]+$ && $checksum =~ ^[0-9a-f]{64}$ ]] ||
+        die 'invalid Ubuntu repository ID or digest'
+      [[ $url == "https://snapshot.ubuntu.com/ubuntu/$ubuntu_snapshot/dists/$suite/InRelease" ]] ||
+        die "Ubuntu repository URL does not match the locked snapshot and suite: $suite"
+      ubuntu_suites+=("$suite")
+      ubuntu_checksums+=("$checksum  _run_ubuntu-archive_dists_${suite}_InRelease")
+    done < <(jq -r --arg arch "$architecture" '
+      .package_repositories[] | [.id, .metadata[$arch].url, .metadata[$arch].sha256] | @tsv
+    ' "$absolute_lock")
+    (( ${#ubuntu_suites[@]} > 0 )) || die 'no Ubuntu suites in OS lock'
+
+    ubuntu_ca_bundle=${MITOSU_BUILD_CA_BUNDLE:-${SSL_CERT_FILE:-}}
+    if [[ -z $ubuntu_ca_bundle ]]; then
+      for cert_bundle in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        if [[ -s $cert_bundle ]]; then
+          ubuntu_ca_bundle=$cert_bundle
+          break
+        fi
+      done
+    fi
+    [[ -f $ubuntu_ca_bundle && -r $ubuntu_ca_bundle && -s $ubuntu_ca_bundle ]] ||
+      die 'Ubuntu builds need a readable host CA bundle in MITOSU_BUILD_CA_BUNDLE'
+
+    require_command python3
+    ubuntu_stage=$(make_private_temp_dir ubuntu-indexes)
+    python3 "$SCRIPT_DIR/stage-ubuntu-indexes.py" "$absolute_lock" "$architecture" \
+      "$(ensure_build_root)/repository-metadata" "$ubuntu_stage/archives" "$ubuntu_ca_bundle"
+
+    if [[ $profile != common ]]; then
+      toolchain_cache="$(ensure_build_root)/toolchains"
+      mkdir -p -- "$toolchain_cache"
+      install -d -m 0755 -- "$ubuntu_stage/toolchains"
+      stage_toolchain "$toolchain_url" "$toolchain_sha256" node.tar.xz
+      if [[ $profile == python ]]; then
+        stage_toolchain "$python_source_url" "$python_source_sha256" python.tar.xz
+        stage_toolchain "$uv_url" "$uv_sha256" uv.tar.gz
+      fi
+      build_arguments+=(--volume "$ubuntu_stage/toolchains:/run/ubuntu-toolchains:ro")
+    fi
+
     build_arguments+=(
+      --secret "id=ubuntu_ca,src=$ubuntu_ca_bundle"
+      --volume "$ubuntu_stage/archives:/run/ubuntu-archive:ro"
       --build-arg "COMMON_PACKAGES=$common_packages"
       --build-arg "UBUNTU_SNAPSHOT=$ubuntu_snapshot"
+      --build-arg "UBUNTU_SUITES=$(IFS=' '; printf '%s' "${ubuntu_suites[*]}")"
+      --build-arg "UBUNTU_INRELEASE_SHA256=$(printf '%s\n' "${ubuntu_checksums[@]}")"
     )
     ;;
   almalinux)
@@ -275,6 +387,7 @@ jq -n \
   --arg image_digest "$image_digest" \
   --arg source_revision "$source_revision" \
   --arg runner_source_digest "$runner_source_digest" \
+  --arg runner_input "$runner_input" \
   --arg profile "$profile" \
   --arg base_image "$base_image" \
   '{
@@ -285,6 +398,7 @@ jq -n \
     local_image_digest: $image_digest,
     source_revision: $source_revision,
     runner_source_digest: $runner_source_digest,
+    runner_input: $runner_input,
     profile: $profile,
     base_image: $base_image
   }' > "$report_directory/$image_id-$architecture-build.json"

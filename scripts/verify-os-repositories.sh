@@ -15,7 +15,8 @@ usage() {
 Usage: scripts/verify-os-repositories.sh --distribution ID --architecture ARCH
 
 Download every locked repository metadata file into private staging under
-MITOSU_BUILD_ROOT and fail unless its SHA-256 matches the OS lock.
+MITOSU_BUILD_ROOT and fail unless its SHA-256 matches the OS lock. Reuse exact
+metadata already present in the private cache.
 EOF
 }
 
@@ -62,13 +63,24 @@ absolute_lock="$REPOSITORY_ROOT/$lock_path"
 
 staging_directory=$(make_private_temp_dir repository-metadata)
 trap 'rm -rf -- "$staging_directory"' EXIT
+cache_directory=$(ensure_build_root)/repository-metadata
+mkdir -p -- "$cache_directory"
 
 while IFS=$'\t' read -r repository_id url expected_sha256; do
-  output="$staging_directory/$repository_id.metadata"
-  curl --fail --silent --show-error --location --output "$output" "$url"
+  cached="$cache_directory/$expected_sha256"
+  output=$cached
+  if [[ ! -f $cached ]]; then
+    output="$staging_directory/$repository_id.metadata"
+    curl --fail --silent --show-error --location \
+      --retry 4 --retry-max-time 120 --connect-timeout 10 --max-time 30 \
+      --output "$output" "$url"
+  fi
   actual_sha256=$(sha256_file "$output")
   [[ $actual_sha256 == "$expected_sha256" ]] ||
     die "repository metadata changed for $repository_id: expected $expected_sha256, got $actual_sha256"
+  if [[ "$output" != "$cached" ]]; then
+    mv -f -- "$output" "$cached"
+  fi
   printf 'verified %s %s metadata: %s\n' "$distribution_id" "$repository_id" "$expected_sha256"
 done < <(jq -r --arg architecture "$architecture" \
   '.package_repositories[] | [.id, .metadata[$architecture].url, .metadata[$architecture].sha256] | @tsv' \

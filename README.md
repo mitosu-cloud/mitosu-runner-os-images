@@ -56,6 +56,27 @@ every package-repository metadata file. Verify the external repository state:
 make verify-inputs
 ```
 
+Ubuntu builds use the locked snapshot suites for each architecture. The builder
+checks each InRelease SHA-256 against the OS lock and each package index against
+that InRelease. It rechecks cached files under
+`MITOSU_BUILD_ROOT/repository-metadata` when the build root is reused.
+The builder mounts the staged indexes read-only for APT. APT checks the Ubuntu
+signatures and index digests inside the build before resolving any packages.
+The install step checks the InRelease digests against the OS lock again.
+The builder also downloads and verifies the locked toolchain archives before
+starting the profile build. It reuses archives by SHA-256 from
+`MITOSU_BUILD_ROOT/toolchains`. The image build checks each archive again
+before extraction from its read-only mount.
+APT derives the package download plan from those verified indexes. The build
+fetches up to four packages at a time and checks each SHA-256 before installation.
+On a failed package request it can fetch the same bytes from Canonical's
+architecture-specific package mirror or Ubuntu's primary Launchpad archive.
+Both routes use the original SHA-256 from the snapshot.
+HTTPS package downloads use the build host's CA bundle, which is mounted only
+during each install step. Set
+`MITOSU_BUILD_CA_BUNDLE` if your builder uses a different PEM bundle than the
+system default.
+
 Build one native common image after the runner lock has been resolved:
 
 ```sh
@@ -75,11 +96,50 @@ checksum-pinned Python.org 3.14.4 source and installs checksum-pinned uv 0.10.8.
 Both retain the snapshot-locked native build prerequisites, run as UID/GID
 1000, use `/mitosu/workspace`, and contain no OpenShell policy.
 
-The checked-in runner lock selects the public multi-platform
+The checked-in runner lock selects the multi-platform
 `ghcr.io/mitosu-cloud/mitosurunner` image by immutable OCI index digest. Local
 pipeline work may provide `RUNNER_IMAGE` and `RUNNER_SOURCE_DIGEST` explicitly;
 both must be immutable digest references and the override is recorded in build
-and smoke reports. Overrides never update or bypass the release lock.
+and smoke reports. The lock also records the negotiated Noise profile and the
+SHA-256 of the executable for each Linux architecture. To qualify a published
+runner index, use a Docker builder that can run amd64 and arm64 containers.
+
+Before publishing a single-layer runner OCI archive, verify the index, platform
+manifests, entrypoint and both executable hashes against the existing lock.
+This check reads the archive locally without running any executable.
+
+```sh
+python3 scripts/verify-runner-images.py verify-archive "$RUNNER_OCI_ARCHIVE"
+```
+
+Use that archive to build a local workload while the runner registry is unavailable.
+The builder verifies both platforms and stages only the executable for the selected
+architecture. The report records the locked runner reference and `locked-archive`
+input. Base images and package snapshots continue to use their normal locked sources.
+
+```sh
+make build DISTRIBUTION=ubuntu-26.04 PROFILE=node RUNNER_ARCHIVE="$RUNNER_OCI_ARCHIVE"
+```
+
+Publish only after the offline runner-lock approval is in place. An
+authenticated registry operator runs the publisher with Skopeo, the
+approved public pins and proof. The publisher stages only hash-verified OCI
+blobs, copies both platforms by digest, and verifies the bytes read back
+from the registry. [Runner lock approval](docs/release.md#approve-the-locked-runner-image)
+
+```sh
+RUNNER_INDEX_REFERENCE=$(scripts/publish-runner-image.sh "$RUNNER_OCI_ARCHIVE") || exit
+python3 scripts/verify-runner-images.py qualify "$RUNNER_INDEX_REFERENCE" > /tmp/runner-lock.json
+diff -u locks/runner.json /tmp/runner-lock.json
+```
+
+The verifier starts both guest binaries under an unprivileged identity. Each
+must complete an encrypted greeting and shutdown over stdio using X25519 and
+ML-KEM-1024. The build and smoke stages repeat the exchange with the installed
+runner. Before signing a pack, the release job reads each digest-pinned workload
+image from a stopped container, compares its marker with the manifest, and
+checks its actual executable against the architecture-specific hash in the
+reviewed lock. Local overrides cannot qualify a different runner for release.
 
 Smoke a built image with no network and a read-only root filesystem:
 
@@ -176,11 +236,14 @@ make runtime-pack \
   TOOL_IMAGE=ghcr.io/example/tool-image@sha256:<digest> \
   IMAGE_SET=/absolute/path/to/image-set.json
 
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY=/protected/path/to/pq-public.der
 make sign-runtime-pack \
+  PQ_SIGNING_KEY=/protected/path/to/pq-private.pem \
   RUNTIME_PACK_DIR=/tmp/mitosu-runner-os-images/runtime-packs/apple-container-0.41.0-arm64 \
   SIGNING_KEY=/protected/path/to/ed25519-private-key.pem \
   RUNTIME_PACK_SOURCE=/absolute/installed/release/directory
 
+export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX='REPLACE_WITH_APPROVED_64_HEX_CHARACTERS'
 make verify-runtime-pack \
   RUNTIME_PACK_DIR=/tmp/mitosu-runner-os-images/runtime-packs/apple-container-0.41.0-arm64
 ```
@@ -203,6 +266,10 @@ Pages downloads remain available without being republished by the new workflow.
 See the
 [release policy](docs/release.md) for environment setup, publication gates,
 and key handling.
+
+Every signed release carries a detached ML-DSA-87 signature in `manifest.ml-dsa-87.sig`. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY` to the independently provisioned DER SubjectPublicKeyInfo file. Pass `PQ_SIGNING_KEY=/protected/path/to/pq.pem` to `make sign-runtime-pack`. Use OpenSSL 3.5 or later with ML-DSA-87 enabled. The signing and publishing jobs use the repository variable `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` for the public DER. The protected signing environment supplies `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`. Provision the public pin in both jobs before issuing a release. Signing and publication both require it.
+
+The binary sidecar is exactly 4,627 bytes. It signs the ASCII bytes of `mitosu-runtime-pack-manifest-v1`, one zero byte and the exact `manifest.json` bytes using pure ML-DSA with an empty context. The existing Ed25519 signature and independently pinned manifest digest still apply. Distribute the new public root to consumers through their trusted deployment before first use. [ML-DSA](https://csrc.nist.gov/pubs/fips/204/final) · [Public-key encoding](https://www.rfc-editor.org/rfc/rfc9881.html)
 
 See [architecture](docs/architecture.md),
 [adding an image](docs/adding-an-image.md), and

@@ -13,6 +13,7 @@
     "architecture",
     "development_profile",
     "runner_protocol",
+    "runner_transport",
     "runner_source_digest",
     "tool_user",
     "capabilities",
@@ -38,6 +39,7 @@
       "pattern": "^[a-z][a-z0-9-]*$"
     },
     "runner_protocol": { "const": "mitosu.runner.v1" },
+    "runner_transport": { "const": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s" },
     "runner_source_digest": {
       "type": "string",
       "pattern": "^[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"

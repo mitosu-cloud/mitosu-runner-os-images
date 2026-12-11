@@ -36,7 +36,7 @@ test:
 
 lint:
 	@command -v shellcheck >/dev/null || { echo 'error: shellcheck is required' >&2; exit 1; }
-	@shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh tests/common/*.sh images/common/*.sh
+	@shellcheck scripts/*.sh scripts/lib/*.sh tests/*.sh tests/common/*.sh images/common/*.sh images/ubuntu/*.sh
 
 verify-inputs:
 	@for distribution in $$(jq -r '.distributions[].id' locks/image-matrix.json); do \
@@ -53,6 +53,7 @@ build:
 	  if [[ -n "$(PROFILE)" ]]; then args+=(--profile "$(PROFILE)"); fi; \
 	  if [[ -n "$(RUNNER_IMAGE)" ]]; then args+=(--runner-image "$(RUNNER_IMAGE)"); fi; \
 	  if [[ -n "$(RUNNER_SOURCE_DIGEST)" ]]; then args+=(--runner-source-digest "$(RUNNER_SOURCE_DIGEST)"); fi; \
+	  if [[ -n "$(RUNNER_ARCHIVE)" ]]; then args+=(--runner-archive "$(RUNNER_ARCHIVE)"); fi; \
 	  ./scripts/build-images.sh "$${args[@]}"
 
 smoke:
@@ -101,6 +102,7 @@ assemble-runtime-pack:
 	  --pack-id "$(PACK_ID)" \
 	  --target-os "$(TARGET_OS)" \
 	  --target-arch "$(TARGET_ARCH)" \
+	  $(if $(OPENSHELL_SOURCE_REVISION),--openshell-source-revision "$(OPENSHELL_SOURCE_REVISION)") \
 	  --oci-images "$(OCI_IMAGES)" \
 	  $(ARTIFACT_ARGS)
 
@@ -111,7 +113,7 @@ sign-runtime-pack:
 	@./scripts/sign-runtime-pack.sh \
 	  --pack-dir "$(RUNTIME_PACK_DIR)" \
 	  --private-key "$(SIGNING_KEY)" \
-	  --source "$(RUNTIME_PACK_SOURCE)"
+	  --source "$(RUNTIME_PACK_SOURCE)" --ml-dsa-87-private-key "$(PQ_SIGNING_KEY)"
 
 verify-runtime-pack:
 	@test -n "$(RUNTIME_PACK_DIR)" || { echo 'error: set RUNTIME_PACK_DIR' >&2; exit 2; }

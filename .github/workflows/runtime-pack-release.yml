@@ -4,19 +4,35 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact 40-character source revision containing the release contract
+        description: Exact 40-character revision of the dispatched release workflow
         required: true
         type: string
       release_tag:
         description: Immutable tag; must equal runtime-pack- plus the manifest pack_id
         required: true
         type: string
+      target_os:
+        description: OS of the production runtime pack
+        required: true
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos
       candidate_run_id:
         description: Successful protected staging workflow run containing the immutable candidate artifact
         required: true
         type: string
       candidate_sha256:
         description: SHA-256 of the unsigned candidate archive
+        required: true
+        type: string
+      candidate_sha512:
+        description: SHA-512 of the exact approved candidate archive
+        required: true
+        type: string
+      approval_b64:
+        description: Detached base64 ML-DSA-87 approval from the independent release authority
         required: true
         type: string
       source_base_url:
@@ -52,14 +68,21 @@ jobs:
         id: inputs
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          TARGET_OS: ${{ inputs.target_os }}
         run: |
+          [[ "$TARGET_OS" == linux || "$TARGET_OS" == macos ]]
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]]
           [[ "$CANDIDATE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$CANDIDATE_SHA512" =~ ^[a-f0-9]{128}$ ]]
+          test "$GITHUB_REPOSITORY" = mitosu-cloud/mitosu-runner-os-images
           [[ "$CANDIDATE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
           [[ "$SOURCE_BASE_URL" == https://* ]]
           [[ "$SOURCE_BASE_URL" != *\?* && "$SOURCE_BASE_URL" != *\#* ]]
@@ -83,13 +106,76 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
-          sudo apt-get install --yes jq python3-jsonschema shellcheck zstd
+          sudo apt-get install --yes e2fsprogs jq python3-jsonschema shellcheck zstd
           make test
           make lint
 
+  verify-darwin-runtime:
+    name: Verify Apple Silicon runtime and guest filesystems
+    needs: validate-candidate
+    if: ${{ inputs.target_os == 'macos' }}
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Prepare the native verifier
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
+          command -v zstd >/dev/null || brew install zstd
+          if ! brew list --versions e2fsprogs >/dev/null; then
+            brew install e2fsprogs
+          fi
+          printf '%s/sbin\n' "$(brew --prefix e2fsprogs)" >> "$GITHUB_PATH"
+
+      - name: Download immutable candidate artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.validate-candidate.outputs.candidate_artifact }}
+          path: ${{ runner.temp }}/native-runtime-candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+
+      - name: Verify staged native signatures and guest filesystems
+        env:
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+        run: |
+          candidate=$(python3 - "$RUNNER_TEMP/native-runtime-candidate" <<'PYTHON'
+          from pathlib import Path
+          import sys
+
+          items = list(Path(sys.argv[1]).iterdir())
+          if len(items) != 1 or items[0].is_symlink() or not items[0].is_file():
+              sys.exit("Expected one regular candidate archive")
+          print(items[0])
+          PYTHON
+          )
+          printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | shasum -a 256 -c
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | shasum -a 512 -c
+          ./scripts/extract-runtime-pack-candidate.py "$candidate" "$RUNNER_TEMP/native-runtime-source"
+          python3 ./scripts/verify-openshell-driver-provenance.py \
+            "$RUNNER_TEMP/native-runtime-source/pack" --verify-darwin-signatures
+          python3 ./scripts/verify-runner-images.py verify-macos-rootfs \
+            "$RUNNER_TEMP/native-runtime-source/pack"
+
   sign-runtime-pack:
     name: Validate, sign, and stage reviewed runtime pack
-    needs: validate-candidate
+    needs: [validate-candidate, verify-darwin-runtime]
+    if: >-
+      ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
+          ((inputs.target_os == 'linux' && needs.verify-darwin-runtime.result == 'skipped') ||
+           (inputs.target_os == 'macos' && needs.verify-darwin-runtime.result == 'success')) }}
     runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]
     timeout-minutes: 45
     environment: runtime-release
@@ -159,7 +245,9 @@ jobs:
         id: candidate
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_OS: ${{ inputs.target_os }}
         run: |
           install -d -m 0700 "$MITOSU_BUILD_ROOT/release-input"
           artifact_dir="$MITOSU_BUILD_ROOT/release-input/artifact"
@@ -172,27 +260,51 @@ jobs:
           candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
           mv -- "${candidate_files[0]}" "$candidate"
           printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
           ./scripts/extract-runtime-pack-candidate.py \
             "$candidate" "$MITOSU_BUILD_ROOT/release-input/extracted"
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
-          ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --github-release
+          ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --target-os "$TARGET_OS" --github-release
           pack_id=$(jq -er '.pack_id' "$pack/manifest.json")
           test "$RELEASE_TAG" = "runtime-pack-$pack_id"
           printf 'pack_id=%s\n' "$pack_id" >> "$GITHUB_OUTPUT"
 
-      - name: Verify OCI image provenance
+      - name: Verify independent approval before signing
+        id: approval
+        env:
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
         run: |
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
+          approved_manifest=$(./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$pack/manifest.json" --print-manifest-sha512)
+          [[ "$approved_manifest" =~ ^[a-f0-9]{128}$ ]]
+          printf 'manifest_sha512=%s\n' "$approved_manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify OCI image provenance and workload platforms
+        env:
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+        run: |
+          pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
+          runner_lock="$MITOSU_BUILD_ROOT/release-input/verified-runner.json"
+          (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
           printf '%s' "$GH_TOKEN" | docker login ghcr.io \
             --username "$GITHUB_ACTOR" --password-stdin >/dev/null
           cleanup_registry() {
             docker logout ghcr.io >/dev/null 2>&1 || true
           }
           trap cleanup_registry EXIT
-          while IFS= read -r reference; do
-            gh attestation verify "oci://$reference" \
-              --owner mitosu-cloud
-          done < <(jq -er '.oci_images[].reference' "$pack/manifest.json")
+          ./scripts/verify-runtime-image-provenance.sh "$pack"
+          python3 ./scripts/verify-runner-images.py verify-pack "$pack" --runner-lock "$runner_lock"
           cleanup_registry
           trap - EXIT
 
@@ -200,37 +312,53 @@ jobs:
         id: release
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
           PACK_ID: ${{ needs.validate-candidate.outputs.pack_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM }}
+          PQ_SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM }}
+          PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
+          TARGET_OS: ${{ inputs.target_os }}
+          APPROVED_MANIFEST_SHA512: ${{ steps.approval.outputs.manifest_sha512 }}
         run: |
           expected_public_key=$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)
           [[ "$expected_public_key" =~ ^[a-f0-9]{64}$ ]]
+          export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$expected_public_key"
           [[ -n "$SIGNING_KEY_PEM" ]]
           candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
           printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
-          ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --github-release >/dev/null
+          ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --target-os "$TARGET_OS" --github-release >/dev/null
           test "$(jq -er '.pack_id' "$pack/manifest.json")" = "$PACK_ID"
 
-          key_file="$RUNNER_TEMP/runtime-pack-signing-key.pem"
+          signing_inputs=$(mktemp -d "$RUNNER_TEMP/runtime-pack-keys.XXXXXXXX")
+          key_file="$signing_inputs/ed25519.pem"
+          pq_key_file="$signing_inputs/ml-dsa-87.pem"
           cleanup_key() {
-            rm -f -- "$key_file"
+            rm -rf -- "$signing_inputs"
           }
           trap cleanup_key EXIT
           (umask 077; printf '%s\n' "$SIGNING_KEY_PEM" > "$key_file")
-          unset SIGNING_KEY_PEM
-          ./scripts/sign-runtime-pack.sh \
-            --pack-dir "$pack" \
-            --private-key "$key_file" \
-            --source "$SOURCE_BASE_URL" >/dev/null
+          signing=(--pack-dir "$pack" --private-key "$key_file" --source "$SOURCE_BASE_URL"
+                   --approved-manifest-sha512 "$APPROVED_MANIFEST_SHA512")
+          verification=(--pack-dir "$pack" --public-key "$expected_public_key")
+          [[ -n $PQ_PIN_B64 && -n $PQ_SIGNING_KEY_PEM ]] || {
+            echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
+            exit 1
+          }
+          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$signing_inputs/ml-dsa-87.der"
+          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
+          (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
+          signing+=(--ml-dsa-87-private-key "$pq_key_file")
+          verification+=(--ml-dsa-87-public-key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY")
+          unset SIGNING_KEY_PEM PQ_SIGNING_KEY_PEM
+          ./scripts/sign-runtime-pack.sh "${signing[@]}" >/dev/null
+          test "$(tr -d '[:space:]' < "$pack/ed25519-public-key.hex")" = "$expected_public_key"
+          ./scripts/verify-runtime-pack.sh "${verification[@]}" >/dev/null
           cleanup_key
           trap - EXIT
-          test "$(tr -d '[:space:]' < "$pack/ed25519-public-key.hex")" = "$expected_public_key"
-          ./scripts/verify-runtime-pack.sh \
-            --pack-dir "$pack" \
-            --public-key "$expected_public_key" >/dev/null
 
           release_dir="$MITOSU_BUILD_ROOT/release-output"
           install -d -m 0700 "$release_dir"
@@ -238,6 +366,7 @@ jobs:
           cp -- "$pack/"* "$release_dir/"
           (
             cd "$release_dir"
+            export LC_ALL=C
             sha256sum -- * > SHA256SUMS
           )
           while IFS= read -r -d '' asset; do
@@ -256,6 +385,7 @@ jobs:
   publish-release:
     name: Attest, publish, and verify immutable GitHub assets
     needs: [validate-candidate, sign-runtime-pack]
+    if: ${{ !cancelled() && needs.validate-candidate.result == 'success' && needs.sign-runtime-pack.result == 'success' }}
     runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]
     # uploads.github.com is substantially slower than Actions artifact storage on
     # the protected publisher path. Preserve the measured low-speed guard below,
@@ -268,7 +398,8 @@ jobs:
       id-token: write
     env:
       GH_TOKEN: ${{ github.token }}
-      RELEASE_DIR: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
+      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish
+      RELEASE_INPUT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
     steps:
       - name: Download signed release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -283,16 +414,64 @@ jobs:
           persist-credentials: false
 
       - name: Reverify signed release bytes
+        id: verified
+        env:
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_BASE_URL: ${{ inputs.source_base_url }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
         run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             ca-certificates curl jq python3-jsonschema zstd
-          (cd "$RELEASE_DIR" && sha256sum --check --strict SHA256SUMS)
-          install -d -m 0700 "$RUNNER_TEMP/signed-pack"
-          cp -- "$RELEASE_DIR/"* "$RUNNER_TEMP/signed-pack/"
-          rm -- "$RUNNER_TEMP/signed-pack/SHA256SUMS"
-          ./scripts/verify-runtime-pack.sh --pack-dir "$RUNNER_TEMP/signed-pack" \
-            --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)"
+          staging=$(mktemp -d -- "$RUNNER_TEMP/verified-runtime-release.XXXXXXXX")
+          staging=$(realpath -e -- "$staging")
+          pack="$staging/pack"
+          install -d -m 0700 "$pack"
+          shopt -s dotglob nullglob
+          for asset in "$RELEASE_INPUT/"*; do
+            [[ -f $asset && ! -L $asset ]]
+            cp -P -- "$asset" "$pack/"
+          done
+          checksum="$staging/downloaded-checksums"
+          mv -- "$pack/SHA256SUMS" "$checksum"
+          (
+            cd "$pack"
+            export LC_ALL=C
+            sha256sum -- *
+          ) > "$staging/verified-checksums"
+          cmp -s -- "$staging/verified-checksums" "$checksum" || {
+            echo 'Release checksums differ from the verified pack.' >&2
+            exit 1
+          }
+
+          verification=(--pack-dir "$pack" --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)")
+          ./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$pack/manifest.json"
+          pin="$staging/runtime-pack-pq-public.der"
+          printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
+          verification+=(--ml-dsa-87-public-key "$pin")
+          ./scripts/verify-runtime-pack.sh "${verification[@]}"
+          runner_lock="$staging/verified-runner.json"
+          (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
+          python3 ./scripts/verify-runner-images.py verify-pack-runner-lock "$pack" --runner-lock "$runner_lock"
+          jq -e --arg source "$SOURCE_BASE_URL" \
+            '.source.type == "https" and .source.base_url == $source' \
+            "$pack/release-handoff.json" >/dev/null
+          install -m 0400 -- "$staging/verified-checksums" "$pack/SHA256SUMS"
+          checksum_hash=$(sha256sum -- "$staging/verified-checksums")
+          checksum_hash=${checksum_hash%% *}
+          ./scripts/upload-runtime-pack-release.sh --verify "$pack" "$checksum_hash"
+          chmod a-w -- "$pack/"*
+          printf 'directory=%s\nchecksums_sha256=%s\n' "$pack" "$checksum_hash" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned GitHub CLI
         id: gh_cli
@@ -304,7 +483,7 @@ jobs:
         id: provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
         with:
-          subject-checksums: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output/SHA256SUMS
+          subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS
 
       - name: Publish immutable GitHub release
         id: publish
@@ -313,7 +492,10 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_DIR: ${{ steps.verified.outputs.directory }}
+          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
         run: |
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             printf 'error: release already exists: %s\n' "$RELEASE_TAG" >&2
             exit 1
@@ -338,13 +520,16 @@ jobs:
           release_id=$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --json databaseId --jq .databaseId)
+          [[ "$release_id" =~ ^[1-9][0-9]{0,19}$ ]]
+          printf 'created_release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
           ./scripts/upload-runtime-pack-release.sh \
-            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR"
+            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           # Check server-stored bytes before publishing and locking the release.
-          install -d -m 0700 "$RUNNER_TEMP/draft-assets"
+          draft_assets=$(mktemp -d -- "$RUNNER_TEMP/draft-assets.XXXXXXXX")
+          draft_assets=$(realpath -e -- "$draft_assets")
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$RUNNER_TEMP/draft-assets"
-          diff --recursive -- "$RELEASE_DIR" "$RUNNER_TEMP/draft-assets"
+            --dir "$draft_assets"
+          ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$CHECKSUMS_SHA256"
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           test "$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -352,9 +537,12 @@ jobs:
             --jq .isImmutable)" = true
 
       - name: Remove incomplete draft after publication failure
-        if: failure() && steps.gh_cli.outcome == 'success' && steps.publish.outcome == 'failure'
+        if: >-
+          ${{ failure() && steps.gh_cli.outcome == 'success' &&
+              steps.publish.outcome == 'failure' && steps.publish.outputs.created_release_id != '' }}
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          CREATED_RELEASE_ID: ${{ steps.publish.outputs.created_release_id }}
         run: |
           release_record=$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -362,14 +550,18 @@ jobs:
             --jq '[.databaseId, .isDraft] | @tsv' 2>/dev/null || true)
           if [[ -n "$release_record" ]]; then
             IFS=$'\t' read -r release_id is_draft <<< "$release_record"
-            [[ "$release_id" =~ ^[0-9]+$ && "$is_draft" == true ]]
-            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            if [[ "$release_id" =~ ^[1-9][0-9]{0,19}$ && "$release_id" == "$CREATED_RELEASE_ID" && "$is_draft" == true ]]; then
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$release_id"
+            fi
           fi
 
       - name: Verify anonymous public GitHub asset delivery
         env:
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
+          RELEASE_DIR: ${{ steps.verified.outputs.directory }}
+          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
         run: |
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           python3 ./scripts/fetch-runtime-pack-release.py \
             --base-url "$SOURCE_BASE_URL" --expected-pack "$RELEASE_DIR"
 

@@ -93,7 +93,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          for tool in curl gh git jq jsonschema podman realpath; do
+          for tool in curl debugfs gh git jq jsonschema mke2fs podman realpath; do
             command -v "$tool"
           done
           if [[ "$ARCHITECTURE" == arm64 || "$ARCHITECTURE" == both ]]; then
@@ -194,14 +194,19 @@ jobs:
           subject-digest: ${{ steps.report.outputs.subject_digest }}
           push-to-registry: true
 
-      - name: Record provenance in immutable release report
+      - name: Verify and record provenance in immutable release report
         env:
+          HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}
           ATTESTATION_ID: ${{ steps.provenance.outputs.attestation-id }}
           ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
           REPORT_PATH: ${{ steps.report.outputs.path }}
+          SUBJECT_NAME: ${{ steps.report.outputs.subject_name }}
+          SUBJECT_DIGEST: ${{ steps.report.outputs.subject_digest }}
         run: |
           test -n "$ATTESTATION_ID"
           test -n "$ATTESTATION_URL"
+          gh attestation verify "oci://$SUBJECT_NAME@$SUBJECT_DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --signer-digest "$GITHUB_WORKFLOW_SHA"
           chmod u+w "$REPORT_PATH"
           jq -S \
             --arg id "$ATTESTATION_ID" \

@@ -24,9 +24,9 @@ probe_build_root() {
 }
 
 accepted=$(probe_build_root /tmp/mitosu-runner-os-images-contract)
-[[ $accepted == /tmp/mitosu-runner-os-images-contract ]] ||
-  fail 'a dedicated /tmp build root was not retained'
-pass 'build root accepts a dedicated directory beneath /tmp'
+[[ $accepted == "$(realpath -m -- /tmp/mitosu-runner-os-images-contract)" ]] ||
+  fail 'a dedicated /tmp build root was not canonicalized'
+pass 'build root accepts and canonicalizes a dedicated directory beneath /tmp'
 
 if probe_build_root /tmp > /dev/null 2>&1; then
   fail 'the shared /tmp root was accepted as a build root'

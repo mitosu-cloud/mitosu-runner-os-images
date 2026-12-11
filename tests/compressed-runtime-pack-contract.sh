@@ -59,14 +59,55 @@ PY
   printf 'ok - compressed verifier rejects %s\n' "$variant"
 done
 
-tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
+COPYFILE_DISABLE=1 tar -C "$staging" -czf "$staging/candidate.tar.gz" pack
 "$REPOSITORY_ROOT/scripts/extract-runtime-pack-candidate.py" "$staging/candidate.tar.gz" "$staging/extracted"
 "$REPOSITORY_ROOT/scripts/verify-runtime-pack-candidate.sh" --pack-dir "$staging/extracted/pack" >/dev/null
+export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der"
+openssl genpkey -algorithm ML-DSA-87 -out "$staging/pq.pem"
+openssl pkey -in "$staging/pq.pem" -pubout -outform DER -out "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
 openssl genpkey -algorithm ED25519 -out "$staging/key.pem" 2>/dev/null
-"$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pack" --private-key "$staging/key.pem" \
+openssl pkey -in "$staging/key.pem" -pubout -outform DER -out "$staging/ed.der"
+MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX=$(tail -c 32 "$staging/ed.der" | od -An -v -tx1 | tr -d '[:space:]')
+export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX
+"$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pack" --private-key "$staging/key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
   --source https://github.com/mitosu-cloud/mitosu-runner-os-images/releases/download/runtime-pack-compressed-fixture/ >/dev/null
 "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack" >/dev/null
 printf 'ok - compressed candidate survives archive extraction and signed GitHub handoff\n'
+
+mkdir "$staging/trace"
+RUNTIME_PACK_ZSTD=$(command -v zstd)
+export RUNTIME_PACK_ZSTD
+export RUNTIME_PACK_TRACE="$staging/zstd-runs"
+cat >"$staging/trace/zstd" <<'ZSTD'
+#!/bin/sh
+printf '%s\n' checked >>"$RUNTIME_PACK_TRACE"
+exec "$RUNTIME_PACK_ZSTD" "$@"
+ZSTD
+chmod 0700 "$staging/trace/zstd"
+for role in ed25519 ml-dsa-87; do
+  copy="$staging/invalid-$role"
+  cp -a -- "$pack" "$copy"
+  if [[ $role == ed25519 ]]; then
+    signature="$copy/manifest.sig"
+    diagnostic='manifest Ed25519 signature is invalid'
+    chmod u+w "$signature"
+    printf '%0128d\n' 0 >"$signature"
+  else
+    signature="$copy/manifest.ml-dsa-87.sig"
+    diagnostic='manifest ML-DSA-87 signature is invalid'
+    chmod u+w "$signature"
+    dd if=/dev/zero of="$signature" bs=4627 count=1 2>/dev/null
+  fi
+  if PATH="$staging/trace:$PATH" "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$copy" \
+      >"$staging/invalid-$role.log" 2>&1; then
+    die 'signed verifier accepted an unapproved signature'
+  fi
+  grep -Fq "$diagnostic" "$staging/invalid-$role.log" || die 'signed verifier failed before checking the signature'
+  [[ ! -e $RUNTIME_PACK_TRACE ]] || die 'signed verifier ran zstd before verifying both signatures'
+done
+PATH="$staging/trace:$PATH" "$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pack" >/dev/null
+[[ -s $RUNTIME_PACK_TRACE ]] || die 'signed verifier skipped payload checks'
+printf 'ok - signed verification gates decompression on both manifest signatures\n'
 
 python3 - "$REPOSITORY_ROOT" <<'PY'
 import importlib.util
