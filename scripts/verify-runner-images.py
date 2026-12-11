@@ -411,15 +411,23 @@ def verify_workload_index(reference):
     require(len(digests) == 2, "workload index must have distinct platform manifests")
 
 
-def verify_pack(directory):
-    manifest = json.loads((directory / "manifest.json").read_bytes())
-    lock = load_runner_lock()
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}[manifest["target_arch"]]
-    macos = manifest["target_os"] == "macos"
-    require(not macos or arch == "arm64", "macOS workload packs require Apple Silicon")
+def locked_workloads(manifest, lock):
     records = [entry for entry in manifest["oci_images"] if entry.get("attestation") is not None]
     require(records, "missing attested workload images")
     for entry in records:
+        attestation = entry["attestation"]
+        require_locked_runner(lock, attestation["runner_source_digest"], attestation["runner_transport"])
+    return records
+
+
+def verify_pack(directory, lock=None):
+    manifest = json.loads((directory / "manifest.json").read_bytes())
+    if lock is None:
+        lock = load_runner_lock()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}[manifest["target_arch"]]
+    macos = manifest["target_os"] == "macos"
+    require(not macos or arch == "arm64", "macOS workload packs require Apple Silicon")
+    for entry in locked_workloads(manifest, lock):
         ref = entry["reference"]
         require(re.fullmatch(r"ghcr\.io/mitosu-cloud/[a-z0-9._/-]+@" + DIGEST, ref),
                 "expected an immutable workload reference")
@@ -441,22 +449,29 @@ def verify_pack(directory):
             print(f"Verified linux/amd64 packaged runner and build identity in {ref}")
 
 
-def load_runner_lock():
-    return json.loads((Path(__file__).resolve().parents[1] / "locks/runner.json").read_bytes())
+def load_runner_lock(path=None):
+    if path is None:
+        path = Path(__file__).resolve().parents[1] / "locks/runner.json"
+    return json.loads(path.read_bytes())
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     sub.add_parser("qualify").add_argument("reference")
-    sub.add_parser("verify-archive", help="check both runner binaries against the lock before publishing").add_argument(
-        "path", type=Path,
-    )
+    archive = sub.add_parser("verify-archive", help="check both runner binaries against the lock before publishing")
+    archive.add_argument("path", type=Path)
+    archive.add_argument("--runner-lock", type=Path)
     extract = sub.add_parser("extract-archive-runner", help="stage a verified runner for a local workload build")
     extract.add_argument("path", type=Path)
     extract.add_argument("architecture", choices=("amd64", "arm64"))
     extract.add_argument("destination", type=Path)
-    sub.add_parser("verify-pack").add_argument("directory", type=Path)
+    pack = sub.add_parser("verify-pack")
+    pack.add_argument("directory", type=Path)
+    pack.add_argument("--runner-lock", type=Path)
+    references = sub.add_parser("verify-pack-runner-lock")
+    references.add_argument("directory", type=Path)
+    references.add_argument("--runner-lock", type=Path, required=True)
     sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
     local = sub.add_parser("verify-local-amd64", help="inspect an already installed image without starting it")
     local.add_argument("reference")
@@ -467,11 +482,14 @@ if __name__ == "__main__":
         if args.operation == "qualify":
             print(json.dumps(qualify(args.reference), indent=2))
         elif args.operation == "verify-archive":
-            print(json.dumps(verify_archive(args.path, load_runner_lock()), indent=2))
+            print(json.dumps(verify_archive(args.path, load_runner_lock(args.runner_lock)), indent=2))
         elif args.operation == "extract-archive-runner":
             verify_archive(args.path, load_runner_lock(), extract=(args.architecture, args.destination))
         elif args.operation == "verify-pack":
-            verify_pack(args.directory)
+            verify_pack(args.directory, load_runner_lock(args.runner_lock))
+        elif args.operation == "verify-pack-runner-lock":
+            manifest = json.loads((args.directory / "manifest.json").read_bytes())
+            locked_workloads(manifest, load_runner_lock(args.runner_lock))
         elif args.operation == "verify-local-amd64":
             verify_local_amd64(args.reference, args.approved_workload, args.lock_json)
             print("Verified local linux/amd64 workload runner bytes")

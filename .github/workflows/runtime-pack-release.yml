@@ -288,8 +288,15 @@ jobs:
           printf 'manifest_sha512=%s\n' "$approved_manifest" >> "$GITHUB_OUTPUT"
 
       - name: Verify OCI image provenance and workload platforms
+        env:
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
         run: |
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
+          runner_lock="$MITOSU_BUILD_ROOT/release-input/verified-runner.json"
+          (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
           printf '%s' "$GH_TOKEN" | docker login ghcr.io \
             --username "$GITHUB_ACTOR" --password-stdin >/dev/null
           cleanup_registry() {
@@ -297,7 +304,7 @@ jobs:
           }
           trap cleanup_registry EXIT
           ./scripts/verify-runtime-image-provenance.sh "$pack"
-          python3 ./scripts/verify-runner-images.py verify-pack "$pack"
+          python3 ./scripts/verify-runner-images.py verify-pack "$pack" --runner-lock "$runner_lock"
           cleanup_registry
           trap - EXIT
 
@@ -412,6 +419,8 @@ jobs:
           APPROVAL_B64: ${{ inputs.approval_b64 }}
           APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
           PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
@@ -450,6 +459,9 @@ jobs:
           printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
           verification+=(--ml-dsa-87-public-key "$pin")
           ./scripts/verify-runtime-pack.sh "${verification[@]}"
+          runner_lock="$staging/verified-runner.json"
+          (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
+          python3 ./scripts/verify-runner-images.py verify-pack-runner-lock "$pack" --runner-lock "$runner_lock"
           jq -e --arg source "$SOURCE_BASE_URL" \
             '.source.type == "https" and .source.base_url == $source' \
             "$pack/release-handoff.json" >/dev/null

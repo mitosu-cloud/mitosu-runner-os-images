@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+import base64
 import contextlib
 import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -18,13 +21,14 @@ spec.loader.exec_module(images)
 
 
 class RunnerArchive(unittest.TestCase):
-    def test_archive_requires_the_locked_index_layers_and_binaries(self):
-        def add(archive, name, contents, mode=0o644):
-            entry = tarfile.TarInfo(name)
-            entry.size = len(contents)
-            entry.mode = mode
-            archive.addfile(entry, io.BytesIO(contents))
+    @staticmethod
+    def add(archive, name, contents, mode=0o644):
+        entry = tarfile.TarInfo(name)
+        entry.size = len(contents)
+        entry.mode = mode
+        archive.addfile(entry, io.BytesIO(contents))
 
+    def fixture(self):
         def blob(contents):
             if not isinstance(contents, bytes):
                 contents = json.dumps(contents).encode()
@@ -38,7 +42,7 @@ class RunnerArchive(unittest.TestCase):
             hashes[arch] = hashlib.sha256(executable).hexdigest()
             layer = io.BytesIO()
             with tarfile.open(fileobj=layer, mode="w:gz") as filesystem:
-                add(filesystem, images.RUNNER_PATH.lstrip("/"), executable, mode=0o755)
+                self.add(filesystem, images.RUNNER_PATH.lstrip("/"), executable, mode=0o755)
             layer_descriptor = blob(layer.getvalue())
             platform = {"os": "linux", "architecture": arch}
             config = blob(dict(platform, config={"Entrypoint": [images.RUNNER_PATH]}))
@@ -48,15 +52,19 @@ class RunnerArchive(unittest.TestCase):
         lock = dict(images.load_runner_lock(), index_digest=index["digest"], binary_sha256=hashes)
         files["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [index]}).encode()
         files["oci-layout"] = b'{"imageLayoutVersion":"1.0.0"}'
+        return files, lock, layer_descriptor
+
+    def write_archive(self, path, files):
+        with tarfile.open(path, "w:") as archive:
+            for name, contents in files.items():
+                self.add(archive, name, contents)
+
+    def test_archive_requires_the_locked_index_layers_and_binaries(self):
+        files, lock, layer_descriptor = self.fixture()
+        hashes = lock["binary_sha256"]
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "runner.tar"
-
-            def write_archive():
-                with tarfile.open(path, "w:") as archive:
-                    for name, contents in files.items():
-                        add(archive, name, contents)
-
-            write_archive()
+            self.write_archive(path, files)
             self.assertEqual(images.verify_archive(path, lock)["binary_sha256"], hashes)
             for arch in ("amd64", "arm64"):
                 destination = Path(directory) / arch
@@ -76,9 +84,87 @@ class RunnerArchive(unittest.TestCase):
             layer_name = layer_descriptor["digest"].replace(":", "/")
             contents = files[f"blobs/{layer_name}"]
             files[f"blobs/{layer_name}"] = bytes([contents[0] ^ 1]) + contents[1:]
-            write_archive()
+            self.write_archive(path, files)
             with self.assertRaisesRegex(ValueError, "blob hash mismatch"):
                 images.verify_archive(path, lock)
+
+    def test_runner_proof_checks_exact_lock_and_distinct_authorities(self):
+        files, lock, _ = self.fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "runner.tar"
+            self.write_archive(archive, files)
+            lock_path = root / "runner.json"
+            lock_path.write_text(json.dumps(lock))
+            tool = ROOT / "scripts/runner-lock-proof.sh"
+            env = os.environ.copy()
+            for role in ("RUNNER_LOCK", "APPROVAL", "PACK"):
+                private, public = root / f"{role}.pem", root / f"{role}.der"
+                subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-87", "-out", private], check=True)
+                private.chmod(0o600)
+                subprocess.run(
+                    ["openssl", "pkey", "-in", private, "-pubout", "-outform", "DER", "-out", public],
+                    check=True,
+                )
+                env[f"{role}_PIN_B64"] = base64.b64encode(public.read_bytes()).decode()
+
+            arguments = [tool, "sign", lock_path, archive, root / "RUNNER_LOCK.der", root / "RUNNER_LOCK.pem"]
+            proof = subprocess.run(arguments, capture_output=True, check=True)
+            env["RUNNER_LOCK_PROOF_B64"] = proof.stdout.decode().strip()
+            verify = [tool, "verify", lock_path]
+            response = subprocess.run(verify, capture_output=True, check=True, env=env)
+            self.assertEqual(response.stdout, lock_path.read_bytes())
+
+            for variable, value in (
+                ("RUNNER_LOCK_PROOF_B64", ""),
+                ("RUNNER_LOCK_PROOF_B64", "A" * 6172),
+            ):
+                with self.subTest(variable=variable, value_length=len(value)):
+                    rejected = subprocess.run(verify, capture_output=True, env=dict(env, **{variable: value}))
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertEqual(rejected.stdout, b"")
+
+            for role in ("APPROVAL", "PACK"):
+                with self.subTest(reused_key=role):
+                    reused = subprocess.run(
+                        [*arguments[:4], root / f"{role}.der", root / f"{role}.pem"],
+                        capture_output=True, check=True,
+                    )
+                    rejected = subprocess.run(verify, capture_output=True, env=dict(
+                        env, RUNNER_LOCK_PIN_B64=env[f"{role}_PIN_B64"],
+                        RUNNER_LOCK_PROOF_B64=reused.stdout.decode().strip(),
+                    ))
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(b"distinct signing key", rejected.stderr)
+
+            lock_path.write_text(json.dumps(lock) + "\n")
+            self.assertNotEqual(subprocess.run(verify, capture_output=True, env=env).returncode, 0)
+            lock["binary_sha256"]["arm64"] = "0" * 64
+            lock_path.write_text(json.dumps(lock))
+            rejected = subprocess.run(arguments, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"archived runner binary hash mismatch", rejected.stderr)
+
+    def test_publisher_checks_workload_against_authenticated_lock(self):
+        _, lock, _ = self.fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lock_path = root / "verified-runner.json"
+            lock_path.write_text(json.dumps(lock))
+            claim = {
+                "runner_source_digest": lock["repository"] + "@" + lock["index_digest"],
+                "runner_transport": images.PROFILE,
+            }
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"oci_images": [{"attestation": claim}]}))
+            verify = [sys.executable, ROOT / "scripts/verify-runner-images.py", "verify-pack-runner-lock", root,
+                      "--runner-lock", lock_path]
+            subprocess.run(verify, capture_output=True, check=True)
+            claim["runner_source_digest"] = lock["repository"] + "@sha256:" + "0" * 64
+            manifest.write_text(json.dumps({"oci_images": [{"attestation": claim}]}))
+            rejected = subprocess.run(verify, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"unqualified workload runner", rejected.stderr)
 
 
 class PackagedRunner(unittest.TestCase):

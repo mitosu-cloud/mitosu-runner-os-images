@@ -497,10 +497,11 @@ pass 'Pages staging preserves prior signed packs beside the current release'
 
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
 awk '
+  /runner-lock-proof.sh verify/ && !signing { runner_lock = NR }
   /verify-runtime-image-provenance.sh/ { provenance = NR }
-  /verify-runner-images.py verify-pack/ { contents = NR }
+  /verify-runner-images.py verify-pack[[:space:]]/ { contents = NR }
   /name: Revalidate, sign, and stage/ { signing = NR }
-  END { exit !(provenance > 0 && contents > provenance && signing > contents) }
+  END { exit !(runner_lock > 0 && provenance > runner_lock && contents > provenance && signing > contents) }
 ' "$workflow" || fail 'protected signing must verify provenance and packaged runner bytes'
 mkdir -m 0700 "$staging/provenance-bin" "$staging/provenance-fixture"
 cat >"$staging/provenance-bin/gh" <<'EOF'
@@ -783,6 +784,17 @@ grep -Fq 'rm -f -- "$HOME/.docker/config.json"' "$publish_workflow" ||
 if grep -Fq 'MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM' "$publish_workflow"; then
   fail 'image publication job references the runtime-pack signing key'
 fi
+# Match the Bash variables in the workflow literally.
+# shellcheck disable=SC2016
+{
+  [[ $(grep -Fc './scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock"' "$workflow") -eq 2 ]] ||
+    fail 'the release signer and publisher must both authenticate the runner lock'
+  grep -Fq 'verify-pack "$pack" --runner-lock "$runner_lock"' "$workflow" ||
+    fail 'workload byte verification must use the authenticated runner lock'
+  grep -Fq 'verify-pack-runner-lock "$pack" --runner-lock "$runner_lock"' "$workflow" ||
+    fail 'release publication must check workloads against the authenticated runner lock'
+}
+pass 'both protected jobs use the independently authenticated runner lock'
 grep -Fq 'RUSTFLAGS="-C relocation-model=static"' "$control_workflow" ||
   fail 'OpenShell sandbox is not forced to a launchable static MUSL executable'
 # GitHub expressions must remain literal here.

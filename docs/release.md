@@ -272,6 +272,28 @@ Use `scripts/verify-runtime-pack.sh --include-manifest` when a caller needs
 those authenticated workload claims. The receipt includes the manifest
 snapshot used for both signature checks.
 
+### Approve the locked runner image
+
+Use an offline ML-DSA-87 key distinct from both the runtime-pack signer and
+the candidate approval authority. After reviewing the immutable runner index
+and the transport checks on both architectures, sign the exact committed lock
+against the qualified OCI archive:
+
+```sh
+scripts/runner-lock-proof.sh sign locks/runner.json "$RUNNER_OCI_ARCHIVE" \
+  "$RUNNER_LOCK_PUBLIC_DER" "$RUNNER_LOCK_PRIVATE_PEM"
+```
+
+The command verifies the archive's index and both runner executable hashes
+before signing. Set `MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64` to the printed
+signature and `MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64` to the independently
+provisioned public DER in unwrapped base64. Both are public repository variables
+used by the protected signer and publisher. Keep the private key offline.
+
+The signer checks the packaged workload bytes against the verified lock. The
+publisher verifies the lock again and checks each signed workload reference
+against it. Any lock edit requires fresh approval.
+
 ### Approve the exact runtime-pack candidate
 
 Provision the approval authority's public DER as unwrapped base64 in the
@@ -310,7 +332,7 @@ The signed release job must stop unless all of the following are available:
 4. a checksum-pinned and executable `openshell_driver_vm` input for each host
    target;
 5. the protected Ed25519 and ML-DSA-87 signing keys, their configured public pins,
-   and a verified approval from the independent ML-DSA-87 release authority; and
+   an ML-DSA-87 candidate approval, and a separately signed runner image lock; and
 6. compressed GitHub Release asset delivery verified anonymously, or an
    installer-owned absolute directory for explicitly local installation.
 
