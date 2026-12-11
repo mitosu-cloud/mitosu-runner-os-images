@@ -274,6 +274,22 @@ snapshot used for both signature checks.
 
 ### Approve the locked runner image
 
+Prepare a proposed lock from the staged OCI archive and the reviewed source
+revision before publication:
+
+```sh
+python3 scripts/verify-runner-images.py inspect-candidate "$RUNNER_OCI_ARCHIVE" \
+  --source-revision "$RUNNER_SOURCE_SHA" > runner-candidate.json
+python3 scripts/verify-runner-images.py extract-archive-runner "$RUNNER_OCI_ARCHIVE" \
+  "$RUNNER_ARCH" ./runner-smoke --runner-lock runner-candidate.json
+./runner-smoke check-transport
+```
+
+Run the extraction and handshake on Linux for both `amd64` and `arm64` in
+isolated qualification environments. The handshakes must emit the transport
+profile in the proposed lock. Review the candidate and commit that exact
+lock as `locks/runner.json` before approving it.
+
 Use an offline ML-DSA-87 key distinct from both the runtime-pack signer and
 the candidate approval authority. After reviewing the immutable runner index
 and the transport checks on both architectures, sign the exact committed lock
@@ -289,6 +305,14 @@ before signing. Set `MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64` to the printed
 signature and `MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64` to the independently
 provisioned public DER in unwrapped base64. Both are public repository variables
 used by the protected signer and publisher. Keep the private key offline.
+
+On the authenticated OCI publishing host, supply those values as
+`RUNNER_LOCK_PROOF_B64` and `RUNNER_LOCK_PIN_B64`. Supply the public candidate
+approval and pack signing pins as `APPROVAL_PIN_B64` and `PACK_PIN_B64`.
+Run `scripts/publish-runner-image.sh "$RUNNER_OCI_ARCHIVE"` with Skopeo and
+the approved registry login. Save the digest-qualified reference it returns.
+The publisher writes only that reference and verifies both platform manifests
+after copying. A retry uses the same digest.
 
 The signer checks the packaged workload bytes against the verified lock. The
 publisher verifies the lock again and checks each signed workload reference

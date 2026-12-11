@@ -121,10 +121,14 @@ input. Base images and package snapshots continue to use their normal locked sou
 make build DISTRIBUTION=ubuntu-26.04 PROFILE=node RUNNER_ARCHIVE="$RUNNER_OCI_ARCHIVE"
 ```
 
-After publishing the exact bytes, repeat the transport qualification against
-the immutable registry reference.
+Publish only after the offline runner-lock approval is in place. An
+authenticated registry operator runs the publisher with Skopeo, the
+approved public pins and proof. The publisher stages only hash-verified OCI
+blobs, copies both platforms by digest, and verifies the bytes read back
+from the registry. [Runner lock approval](docs/release.md#approve-the-locked-runner-image)
 
 ```sh
+RUNNER_INDEX_REFERENCE=$(scripts/publish-runner-image.sh "$RUNNER_OCI_ARCHIVE") || exit
 python3 scripts/verify-runner-images.py qualify "$RUNNER_INDEX_REFERENCE" > /tmp/runner-lock.json
 diff -u locks/runner.json /tmp/runner-lock.json
 ```

@@ -21,6 +21,8 @@ spec.loader.exec_module(images)
 
 
 class RunnerArchive(unittest.TestCase):
+    source_revision = "1" * 40
+
     @staticmethod
     def add(archive, name, contents, mode=0o644):
         entry = tarfile.TarInfo(name)
@@ -45,7 +47,10 @@ class RunnerArchive(unittest.TestCase):
                 self.add(filesystem, images.RUNNER_PATH.lstrip("/"), executable, mode=0o755)
             layer_descriptor = blob(layer.getvalue())
             platform = {"os": "linux", "architecture": arch}
-            config = blob(dict(platform, config={"Entrypoint": [images.RUNNER_PATH]}))
+            config = blob(dict(platform, config={"Entrypoint": [images.RUNNER_PATH], "Labels": {
+                "org.opencontainers.image.revision": self.source_revision,
+                "org.opencontainers.image.source": "https://github.com/mitosu-cloud/mitosurunner",
+            }}))
             manifest = blob({"config": config, "layers": [layer_descriptor]})
             platforms.append(dict(manifest, platform=platform))
         index = blob({"manifests": platforms})
@@ -144,6 +149,39 @@ class RunnerArchive(unittest.TestCase):
             rejected = subprocess.run(arguments, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn(b"archived runner binary hash mismatch", rejected.stderr)
+
+    def test_staged_layout_contains_only_the_approved_image(self):
+        files, lock, layer = self.fixture()
+        extras = {"unreferenced": b"untrusted archive member", "blobs/sha256/" + "0" * 64: b"unreferenced blob"}
+        files.update(extras)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive, layout = root / "runner.tar", root / "layout"
+            self.write_archive(archive, files)
+            receipt = images.stage_runner_layout(archive, lock, layout)
+            self.assertEqual(receipt["reference"], lock["repository"] + "@" + lock["index_digest"])
+            expected = files.keys() - extras.keys()
+            seen = {str(path.relative_to(layout)) for path in layout.rglob("*") if path.is_file()}
+            self.assertEqual(seen, expected)
+            for name in seen - {"index.json", "oci-layout"}:
+                self.assertEqual((layout / name).read_bytes(), files[name])
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                images.stage_runner_layout(archive, lock, layout)
+            files["blobs/" + layer["digest"].replace(":", "/")] = b"changed layer"
+            self.write_archive(archive, files)
+            bad = root / "bad"
+            with self.assertRaisesRegex(ValueError, "blob size mismatch"):
+                images.stage_runner_layout(archive, lock, bad)
+            self.assertFalse(bad.exists())
+
+    def test_candidate_can_be_reviewed_without_publishing_it(self):
+        files, expected, _ = self.fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "runner.tar"
+            self.write_archive(archive, files)
+            self.assertEqual(images.inspect_candidate(archive, self.source_revision), expected)
+            with self.assertRaisesRegex(ValueError, "does not match the selected runner source revision"):
+                images.inspect_candidate(archive, "2" * 40)
 
     def test_publisher_checks_workload_against_authenticated_lock(self):
         _, lock, _ = self.fixture()

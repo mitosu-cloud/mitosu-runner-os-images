@@ -94,6 +94,10 @@ def qualify(reference):
         require(result == PROFILE, f"linux/{arch} runner failed the hybrid transport check")
         with stopped_container(image, arch) as cid:
             hashes[arch], _ = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)
+    return runner_lock(reference, hashes)
+
+
+def runner_lock(reference, hashes):
     return dict(schema_version=1, status="locked", repository=RUNNER,
                 index_digest=reference.split("@")[1], verified_transport=PROFILE,
                 binary_path=RUNNER_PATH, binary_sha256=hashes)
@@ -130,13 +134,32 @@ def oci_blob(archive, descriptor, limit):
     return payload
 
 
-def verify_archive(path, lock, *, extract=None):
+def verify_archive(path, lock, *, extract=None, staged_layout=None):
     reference = lock["repository"] + "@" + lock["index_digest"]
     require_locked_runner(lock, reference, PROFILE)
+    return inspect_runner_archive(path, lock=lock, extract=extract, staged_layout=staged_layout)
+
+
+def inspect_candidate(path, source_revision):
+    require(re.fullmatch(r"[a-f0-9]{40}", source_revision), "expected a full runner source revision")
+    result = inspect_runner_archive(path, source_revision=source_revision)
+    return runner_lock(result["reference"], result["binary_sha256"])
+
+
+def inspect_runner_archive(path, *, lock=None, source_revision=None, extract=None, staged_layout=None):
     require(path.is_file() and path.stat().st_size <= 2 * RUNNER_FILE_LIMIT, "invalid runner archive size")
     hashes = {}
     executable = None
+    if staged_layout is not None:
+        blob_directory = staged_layout / "blobs/sha256"
+        blob_directory.mkdir(parents=True)
     with tarfile.open(path, "r:") as archive:
+        def read_blob(descriptor, limit):
+            contents = oci_blob(archive, descriptor, limit)
+            if staged_layout is not None:
+                (blob_directory / descriptor["digest"].removeprefix("sha256:")).write_bytes(contents)
+            return contents
+
         names = archive.getnames()
         require(len(names) == len(set(names)), "duplicate runner archive member")
         with archive.extractfile(archive_member(archive, "oci-layout", OCI_METADATA_LIMIT)) as stream:
@@ -145,24 +168,31 @@ def verify_archive(path, lock, *, extract=None):
             layout = json.load(stream)
         require(layout.get("schemaVersion") == 2, "invalid OCI archive index")
         roots = layout["manifests"]
-        require(len(roots) == 1 and roots[0]["digest"] == lock["index_digest"],
-                "runner archive does not contain the exact locked index")
-        index = json.loads(oci_blob(archive, roots[0], OCI_METADATA_LIMIT))
+        require(len(roots) == 1, "runner archive must contain exactly one index")
+        if lock is not None:
+            require(roots[0]["digest"] == lock["index_digest"], "runner archive does not contain the exact locked index")
+        index = json.loads(read_blob(roots[0], OCI_METADATA_LIMIT))
+        reference = RUNNER + "@" + roots[0]["digest"]
         require(len(index["manifests"]) == 2, "expected both locked runner platforms")
         for descriptor in index["manifests"]:
             platform = descriptor["platform"]
             arch = platform["architecture"]
             require(platform["os"] == "linux" and arch in ("amd64", "arm64") and arch not in hashes,
                     "unexpected or duplicate runner platform")
-            manifest = json.loads(oci_blob(archive, descriptor, OCI_METADATA_LIMIT))
-            config = json.loads(oci_blob(archive, manifest["config"], OCI_METADATA_LIMIT))
+            manifest = json.loads(read_blob(descriptor, OCI_METADATA_LIMIT))
+            config = json.loads(read_blob(manifest["config"], OCI_METADATA_LIMIT))
             require(config["os"] == "linux" and config["architecture"] == arch, "runner platform mismatch")
             settings = config["config"]
+            if source_revision is not None:
+                labels = settings.get("Labels", {})
+                require(labels.get("org.opencontainers.image.revision") == source_revision
+                        and labels.get("org.opencontainers.image.source") == "https://github.com/mitosu-cloud/mitosurunner",
+                        f"linux/{arch} image does not match the selected runner source revision")
             require(settings.get("Entrypoint") == [RUNNER_PATH] and not settings.get("Cmd"),
                     "unexpected runner entrypoint or default arguments")
             layers = manifest["layers"]
             require(len(layers) == 1, "expected a single runner image layer")
-            layer = oci_blob(archive, layers[0], RUNNER_FILE_LIMIT)
+            layer = read_blob(layers[0], RUNNER_FILE_LIMIT)
             with tarfile.open(fileobj=io.BytesIO(layer), mode="r:gz") as filesystem:
                 runner = RUNNER_PATH.lstrip("/")
                 require(filesystem.getnames().count(runner) == 1, "missing or duplicate runner executable")
@@ -173,13 +203,27 @@ def verify_archive(path, lock, *, extract=None):
                     hashes[arch], payload = hash_stream(stream, entry.size, keep_bytes=selected)
                 if selected:
                     executable = payload
-            require(hashes[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+            if lock is not None:
+                require(hashes[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+    if staged_layout is not None:
+        (staged_layout / "index.json").write_text(json.dumps(layout) + "\n")
+        (staged_layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n')
     if extract is not None:
         require(executable is not None, "missing selected runner platform")
         with extract[1].open("xb") as destination:
             destination.write(executable)
             os.fchmod(destination.fileno(), 0o755)
     return {"status": "verified-archive", "reference": reference, "binary_sha256": hashes}
+
+
+def stage_runner_layout(path, lock, destination):
+    require(not destination.exists() and not destination.is_symlink(), "runner layout destination already exists")
+    with tempfile.TemporaryDirectory(prefix=".runner-layout-", dir=destination.parent) as directory:
+        staging = Path(directory) / "oci"
+        result = verify_archive(path, lock, staged_layout=staging)
+        require(not destination.exists() and not destination.is_symlink(), "runner layout destination already exists")
+        staging.rename(destination)
+    return result
 
 
 def verify_local_amd64(reference, approved_workload, lock):
@@ -459,13 +503,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="operation", required=True)
     sub.add_parser("qualify").add_argument("reference")
+    candidate = sub.add_parser("inspect-candidate", help="compute a proposed runner lock from a local OCI candidate")
+    candidate.add_argument("path", type=Path)
+    candidate.add_argument("--source-revision", required=True)
     archive = sub.add_parser("verify-archive", help="check both runner binaries against the lock before publishing")
     archive.add_argument("path", type=Path)
     archive.add_argument("--runner-lock", type=Path)
+    archive.add_argument("--stage-layout", type=Path, help="write a fresh OCI layout with only verified image blobs")
     extract = sub.add_parser("extract-archive-runner", help="stage a verified runner for a local workload build")
     extract.add_argument("path", type=Path)
     extract.add_argument("architecture", choices=("amd64", "arm64"))
     extract.add_argument("destination", type=Path)
+    extract.add_argument("--runner-lock", type=Path)
     pack = sub.add_parser("verify-pack")
     pack.add_argument("directory", type=Path)
     pack.add_argument("--runner-lock", type=Path)
@@ -481,10 +530,17 @@ if __name__ == "__main__":
     try:
         if args.operation == "qualify":
             print(json.dumps(qualify(args.reference), indent=2))
+        elif args.operation == "inspect-candidate":
+            print(json.dumps(inspect_candidate(args.path, args.source_revision), indent=2))
         elif args.operation == "verify-archive":
-            print(json.dumps(verify_archive(args.path, load_runner_lock(args.runner_lock)), indent=2))
+            lock = load_runner_lock(args.runner_lock)
+            if args.stage_layout is None:
+                result = verify_archive(args.path, lock)
+            else:
+                result = stage_runner_layout(args.path, lock, args.stage_layout)
+            print(json.dumps(result, indent=2))
         elif args.operation == "extract-archive-runner":
-            verify_archive(args.path, load_runner_lock(), extract=(args.architecture, args.destination))
+            verify_archive(args.path, load_runner_lock(args.runner_lock), extract=(args.architecture, args.destination))
         elif args.operation == "verify-pack":
             verify_pack(args.directory, load_runner_lock(args.runner_lock))
         elif args.operation == "verify-pack-runner-lock":
