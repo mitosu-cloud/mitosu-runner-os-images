@@ -124,24 +124,33 @@ jobs:
           musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
           musl_linker_env=${musl_linker_env//-/_}
           musl_cc_env="CC_${MUSL_TARGET//-/_}"
-          export "$musl_linker_env=musl-gcc"
+          # Rust supplies the musl start files and libc. Keep the native linker
+          # driver so its static PIE link does not request a runtime loader.
+          export "$musl_linker_env=cc"
           export "$musl_cc_env=musl-gcc"
           GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release \
             --target "$GNU_TARGET" \
             --package openshell-supervisor --bin openshell-supervisor
-          RUSTFLAGS="-C relocation-model=static" \
-            GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release \
+          GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release \
             --target "$MUSL_TARGET" \
             --package openshell-sandbox --bin openshell-sandbox
 
       - name: Verify and stage runtime binaries
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
           supervisor="$CARGO_TARGET_DIR/$GNU_TARGET/release/openshell-supervisor"
           sandbox="$CARGO_TARGET_DIR/$MUSL_TARGET/release/openshell-sandbox"
+          sandbox_program_headers=$(readelf --program-headers --wide "$sandbox")
+          sandbox_dynamic_section=$(readelf --dynamic --wide "$sandbox")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<<"$sandbox_program_headers" \
+            || grep -Fq '(NEEDED)' <<<"$sandbox_dynamic_section"; then
+            echo "sandbox runtime depends on an ELF loader or shared library" >&2
+            exit 1
+          fi
           supervisor_version=$("$supervisor" --version)
           sandbox_version=$("$sandbox" --version)
           supervisor_description=$(file -b "$supervisor")
@@ -149,8 +158,8 @@ jobs:
           printf '%s\n' "$supervisor_version" "$sandbox_version"
           printf '%s: %s\n' "$supervisor" "$supervisor_description"
           printf '%s: %s\n' "$sandbox" "$sandbox_description"
-          [[ "$supervisor_version" == "openshell-supervisor "*"+g$(git rev-parse HEAD)" ]]
-          [[ "$sandbox_version" == "openshell-sandbox "*"+g$(git rev-parse HEAD)" ]]
+          [[ "$supervisor_version" == "openshell-supervisor "*"+g$SOURCE_SHA" ]]
+          [[ "$sandbox_version" == "openshell-sandbox "*"+g$SOURCE_SHA" ]]
           [[ "$supervisor_description" == *"dynamically linked"* ]]
           [[ "$sandbox_description" != *"dynamically linked"* ]]
           [[ "$sandbox_description" == *"statically linked"* \
@@ -201,6 +210,7 @@ jobs:
           done
 
       - name: Smoke-test exact architecture digests
+        shell: bash
         env:
           ARCHITECTURE: ${{ matrix.architecture }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -215,19 +225,24 @@ jobs:
             digest=$(jq -er '.["containerimage.digest"]' "$RUNNER_TEMP/$component-metadata.json")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
             reference="$repository@$digest"
-            version=$(docker run --rm --pull=always --network=none --read-only --cap-drop ALL \
+            executable="/openshell-$component"
+            docker pull --platform "linux/$ARCHITECTURE" "$reference"
+            docker image inspect "$reference" | jq -e --arg arch "$ARCHITECTURE" \
+              --arg source "$SOURCE_SHA" --arg executable "$executable" '
+                length == 1 and (.[0] | .Os == "linux" and .Architecture == $arch
+                  and .Config.Labels["org.opencontainers.image.revision"] == $source
+                  and .Config.Entrypoint == [$executable] and (.Config.Cmd // []) == []
+                  and .Config.User == "65532:65532")
+              ' >/dev/null
+            (
+              container=$(docker create --pull=never --platform "linux/$ARCHITECTURE" "$reference")
+              trap 'docker rm "$container" >/dev/null' EXIT
+              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE$executable"
+              docker cp "$container:$executable" - | tar -xO | cmp - "$tested"
+            )
+            version=$(docker run --rm --pull=never --network=none --read-only --cap-drop ALL \
               --security-opt no-new-privileges --platform "linux/$ARCHITECTURE" "$reference" --version)
             [[ "$version" == "openshell-$component "*"+g$SOURCE_SHA" ]]
-            (
-              set -euo pipefail
-              container=$(docker create --platform "linux/$ARCHITECTURE" "$reference")
-              trap 'docker rm "$container" >/dev/null' EXIT
-              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE/openshell-$component"
-              docker cp "$container:/openshell-$component" - | tar -xO | cmp - "$tested"
-            )
-            identity=$(docker image inspect "$reference" \
-              --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
-            [[ "$identity" == "linux/$ARCHITECTURE $SOURCE_SHA" ]]
             images=$(jq -c --arg component "$component" --arg digest "$digest" \
               '. + {($component): $digest}' <<<"$images")
           done

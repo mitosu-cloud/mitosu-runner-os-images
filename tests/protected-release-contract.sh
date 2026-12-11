@@ -565,8 +565,12 @@ awk '
   /bash scripts\/verify-runtime-control-tls[.]sh/ { tls = NR }
   /name: Build exact runtime binaries/ { build = NR }
   /--output "type=image,name=[$]repository,push=true,push-by-digest=true,name-canonical=true"/ { push = NR }
-  /name: Smoke-test exact architecture digests/ { smoke = NR }
-  /name: Upload smoke-tested digests/ { upload = NR }
+  /name: Smoke-test exact architecture digests/ { smoke = NR; testing = 1 }
+  /name: Upload smoke-tested digests/ { upload = NR; testing = 0 }
+  testing && /docker pull / { pull = NR }
+  testing && /[.]Config[.]Entrypoint == / { entrypoint = NR }
+  testing && /docker cp .* cmp / { compare_binary = NR }
+  testing && /docker run --rm --pull=never --network=none --read-only --cap-drop ALL/ { execute = NR }
   /[.]source_revision == [$]source_revision/ { verify_source = NR }
   /imagetools create --dry-run/ { preview = NR }
   /verify_index .* < / { check_preview = NR }
@@ -575,10 +579,11 @@ awk '
   /cmp .*registry[.]json/ { compare = NR }
   /imagetools create --tag|--tag |--push[[:space:]]*\\|[$]repository:[$]RELEASE_TAG/ { tag_write = NR }
   END { exit !(tls && tls < build && build < push && push < smoke &&
-               smoke < upload && upload < verify_source &&
+               smoke < pull && pull < entrypoint && entrypoint < compare_binary &&
+               compare_binary < execute && execute < upload && upload < verify_source &&
                verify_source < preview && preview < check_preview && check_preview < publish &&
                publish < readback && readback < compare && !tag_write) }
-' "$control_workflow" || fail 'control image publication must validate and read back the tested indexes'
+' "$control_workflow" || fail 'control images must verify executable bytes before running and read back the tested indexes'
 pass 'control image indexes are qualified by digest before publication'
 gh_installer="$REPOSITORY_ROOT/scripts/install-pinned-gh.sh"
 release_uploader="$REPOSITORY_ROOT/scripts/upload-runtime-pack-release.sh"
@@ -800,8 +805,10 @@ fi
     fail 'release publication must check workloads against the authenticated runner lock'
 }
 pass 'both protected jobs use the independently authenticated runner lock'
-grep -Fq 'RUSTFLAGS="-C relocation-model=static"' "$control_workflow" ||
-  fail 'OpenShell sandbox is not forced to a launchable static MUSL executable'
+grep -Fq 'readelf --program-headers --wide "$sandbox"' "$control_workflow" &&
+  grep -Fq 'readelf --dynamic --wide "$sandbox"' "$control_workflow" &&
+  grep -Fq 'sandbox runtime depends on an ELF loader or shared library' "$control_workflow" ||
+  fail 'OpenShell sandbox must reject an ELF interpreter or shared library dependency'
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
 grep -Fq 'targets: ${{ matrix.gnu_target }},${{ matrix.musl_target }}' "$control_workflow" ||
