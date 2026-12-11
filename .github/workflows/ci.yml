@@ -31,13 +31,36 @@ jobs:
       - name: Install validation tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes e2fsprogs jq python3-jsonschema shellcheck zstd
+          sudo apt-get install --yes build-essential curl e2fsprogs jq perl python3-jsonschema shellcheck zstd
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          archive="$RUNNER_TEMP/openssl-3.5.10.tar.gz"
+          curl --fail --location --show-error --silent --proto '=https' \
+            --proto-redir '=https' --tlsv1.2 --max-redirs 3 \
+            --output "$archive" \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz
+          printf '%s  %s\n' \
+            809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03 \
+            "$archive" | sha256sum --check --strict
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/openssl-3.5.10"
+          ./config no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-pq" \
+            --openssldir="$RUNNER_TEMP/openssl-pq/ssl"
+          make -j4 build_sw
+          make install_sw
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/openssl-pq/bin/openssl" genpkey -algorithm ML-DSA-87 \
+            -out "$RUNNER_TEMP/ml-dsa-check.pem"
+          rm -- "$RUNNER_TEMP/ml-dsa-check.pem"
 
       - name: Record tool versions
         run: |
           jq --version
           jsonschema --version
           shellcheck --version
+          openssl version
 
       - name: Validate and test
         run: |
