@@ -317,6 +317,7 @@ jobs:
         run: |
           expected_public_key=$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)
           [[ "$expected_public_key" =~ ^[a-f0-9]{64}$ ]]
+          export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$expected_public_key"
           [[ -n "$SIGNING_KEY_PEM" ]]
           candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
           printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
@@ -325,10 +326,11 @@ jobs:
           ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --target-os "$TARGET_OS" --github-release >/dev/null
           test "$(jq -er '.pack_id' "$pack/manifest.json")" = "$PACK_ID"
 
-          key_file="$RUNNER_TEMP/runtime-pack-signing-key.pem"
-          pq_key_file="$RUNNER_TEMP/runtime-pack-pq-signing-key.pem"
+          signing_inputs=$(mktemp -d "$RUNNER_TEMP/runtime-pack-keys.XXXXXXXX")
+          key_file="$signing_inputs/ed25519.pem"
+          pq_key_file="$signing_inputs/ml-dsa-87.pem"
           cleanup_key() {
-            rm -f -- "$key_file" "$pq_key_file"
+            rm -rf -- "$signing_inputs"
           }
           trap cleanup_key EXIT
           (umask 077; printf '%s\n' "$SIGNING_KEY_PEM" > "$key_file")
@@ -339,17 +341,17 @@ jobs:
             echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
             exit 1
           }
-          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$RUNNER_TEMP/runtime-pack-pq-public.der"
+          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$signing_inputs/ml-dsa-87.der"
           printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
           (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
           signing+=(--ml-dsa-87-private-key "$pq_key_file")
           verification+=(--ml-dsa-87-public-key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY")
           unset SIGNING_KEY_PEM PQ_SIGNING_KEY_PEM
           ./scripts/sign-runtime-pack.sh "${signing[@]}" >/dev/null
-          cleanup_key
-          trap - EXIT
           test "$(tr -d '[:space:]' < "$pack/ed25519-public-key.hex")" = "$expected_public_key"
           ./scripts/verify-runtime-pack.sh "${verification[@]}" >/dev/null
+          cleanup_key
+          trap - EXIT
 
           release_dir="$MITOSU_BUILD_ROOT/release-output"
           install -d -m 0700 "$release_dir"

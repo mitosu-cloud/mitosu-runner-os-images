@@ -150,12 +150,15 @@ Install that hexadecimal value at
 `release/runtime-pack-ed25519-public-key.hex` in the same reviewed change that
 introduces or rotates the environment secret.
 
-The private key is never committed, uploaded as an artifact, passed to the
-candidate-validation job, or used by the image publication job. The protected
-signing job writes it to a mode-`0600` temporary file, unsets the environment
-value, signs after all manifest bytes are final, checks the derived public key
-against the source-controlled public-key pin, and removes the file before
-packaging. Public outputs contain only `manifest.json`, `ed25519-public-key.hex`,
+The protected signing job writes the keys to owner-only files in a
+private temporary directory outside the candidate and unsets the
+environment values. The signer requires regular mode-`0400` or
+mode-`0600` private key files owned by the signing user, each with
+one link. It validates artifacts against a private manifest snapshot,
+checks the approved manifest digest and both approved public keys,
+then signs the same manifest bytes with both keys. The signing job
+removes its temporary key directory before packaging. Public outputs
+contain only `manifest.json`, `ed25519-public-key.hex`,
 `manifest.sig`, `manifest.ml-dsa-87.sig`, `release-handoff.json`, compressed payloads and `SHA256SUMS`.
 
 Establishing or rotating the official key requires an application release

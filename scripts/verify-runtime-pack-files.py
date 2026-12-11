@@ -48,8 +48,6 @@ def main():
     parser.add_argument("--signed", action="store_true")
     parser.add_argument("--manifest-snapshot", type=Path)
     args = parser.parse_args()
-    if args.manifest_snapshot and not args.signed:
-        parser.error("--manifest-snapshot requires --signed")
     manifest_path = args.manifest_snapshot or (args.pack / "manifest.json")
     manifest = json.loads(manifest_path.read_text())
     artifacts = manifest["artifacts"]
