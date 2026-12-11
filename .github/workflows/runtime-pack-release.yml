@@ -433,6 +433,7 @@ jobs:
           sudo apt-get install --yes --no-install-recommends \
             ca-certificates curl jq python3-jsonschema zstd
           staging=$(mktemp -d -- "$RUNNER_TEMP/verified-runtime-release.XXXXXXXX")
+          staging=$(realpath -e -- "$staging")
           pack="$staging/pack"
           install -d -m 0700 "$pack"
           shopt -s dotglob nullglob
@@ -525,6 +526,7 @@ jobs:
             "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$CHECKSUMS_SHA256"
           # Check server-stored bytes before publishing and locking the release.
           draft_assets=$(mktemp -d -- "$RUNNER_TEMP/draft-assets.XXXXXXXX")
+          draft_assets=$(realpath -e -- "$draft_assets")
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$draft_assets"
           ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$CHECKSUMS_SHA256"
