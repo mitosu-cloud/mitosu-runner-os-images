@@ -19,11 +19,14 @@ identity but cannot issue an official Mitosu runtime-pack signature.
 Do not claim byte-for-byte reproducibility or architecture support until CI has
 produced the corresponding rebuild comparison or native smoke evidence.
 
-The Runtime control TLS workflow runs the release TLS checks against the
-exact OpenShell commit in `locks/openshell.json` on native Linux AMD64 and
-ARM64. It runs on pull requests that change the lock or control image
-workflows and uses read-only permissions. Publication runs the same TLS
-checks again on its own runners.
+The Runtime control preflight workflow checks the exact OpenShell commit in
+`locks/openshell.json` on native Linux AMD64 and ARM64. It runs the release
+TLS tests, builds the GNU supervisor and static musl sandbox, packages both
+with the release Dockerfiles, compares the image contents to the staged
+binaries, and runs each packaged executable with networking disabled.
+The workflow runs on pull requests that change the lock or control image
+workflows and uses read-only permissions. Protected publication repeats the
+TLS and packaging checks on its own runners and verifies registry digests.
 
 ## Runtime-pack release contract
 
