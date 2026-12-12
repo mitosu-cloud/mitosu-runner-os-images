@@ -180,7 +180,7 @@ def verify_darwin_executable(binary, name):
         )
         require(signature.returncode == 0, f"{name} must have a valid Tlaloc Developer ID signature")
         entitlements = subprocess.run(
-            ["/usr/bin/codesign", "--display", "--entitlements", "-", signed.name],
+            ["/usr/bin/codesign", "--display", "--xml", "--entitlements", "-", signed.name],
             capture_output=True, timeout=20,
         )
         try:

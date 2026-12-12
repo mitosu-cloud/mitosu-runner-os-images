@@ -20,6 +20,37 @@ pass() {
   printf 'ok - %s\n' "$1"
 }
 
+python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
+import plistlib
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+verifier = runpy.run_path(sys.argv[1])
+verify = verifier['verify_darwin_executable']
+fixture = verifier['ARM64_MACHO']
+hypervisor = 'com.apple.security.hypervisor'
+
+for attributes in ({hypervisor: True}, {}, {hypervisor: False}, {hypervisor: 'true'}):
+    with patch('subprocess.run') as codesign:
+        codesign.side_effect = (
+            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0, plistlib.dumps(attributes)),
+        )
+        try:
+            verify(fixture, 'VM fixture')
+        except SystemExit as error:
+            assert attributes.get(hypervisor) is not True
+            assert 'must be signed with the Hypervisor entitlement' in str(error)
+        else:
+            assert attributes.get(hypervisor) is True
+        assert codesign.call_args.args[0][:-1] == [
+            '/usr/bin/codesign', '--display', '--xml', '--entitlements', '-',
+        ]
+PY
+pass 'Darwin signature verification requests XML and requires a boolean Hypervisor entitlement'
+
 source_commit=1111111111111111111111111111111111111111
 source_version=0.1.0+g111111111
 printf '#!/bin/sh\nprintf "driver fixture %s\\n"\n' "$source_version" >"$staging/openshell-driver-vm"
