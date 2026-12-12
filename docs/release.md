@@ -12,6 +12,10 @@ rebuild a clean source revision, publish by digest, and use GitHub OIDC to put
 build provenance beside the resulting OCI manifest. Runtime-pack jobs verify
 that provenance before signing.
 
+Dispatch candidate staging and workload publication from the revision being
+reviewed. Their `source_sha` inputs must match the workflow commit. Both
+workflows check this before checkout and use that commit for release tooling.
+
 Tags are discovery aliases only. Runtime packs and handoff reports use immutable
 OCI digests. A fork can publish images and keyless provenance under its own
 identity but cannot issue an official Mitosu runtime-pack signature.
@@ -199,7 +203,8 @@ Upload that archive to a **draft** release and pass its API asset URL to
 `https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/releases/assets/ASSET_ID`.
 GitHub requires push-capable access to private draft assets. Only the existing
 protected `runtime-release` staging job fetches them, with its `GH_TOKEN`
-through `gh api` for an exact same-repository asset URL. It checks
+through `gh api` for an exact same-repository asset URL. The token is scoped
+to the download step. The job checks
 declared/downloaded lengths and the separately pinned candidate SHA-256, then
 uploads the verified bytes as a one-day, uncompressed Actions artifact. The
 staging job no longer depends on a particular self-hosted runner's filesystem.

@@ -35,31 +35,33 @@ jobs:
       # GitHub exposes private draft-release assets only to push-capable tokens.
       # The protected job accepts only this repository's exact numeric asset URL.
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check out exact source revision
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          ref: ${{ inputs.source_sha }}
-          persist-credentials: false
-
       - name: Validate immutable inputs
         env:
           CANDIDATE_ASSET_URL: ${{ inputs.candidate_asset_url }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
           [[ "$CANDIDATE_SHA256" =~ ^[a-f0-9]{64}$ ]]
           asset_prefix="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"
           [[ "$CANDIDATE_ASSET_URL" == "$asset_prefix"* ]]
           asset_id=${CANDIDATE_ASSET_URL#"$asset_prefix"}
           [[ "$asset_id" =~ ^[1-9][0-9]{0,19}$ ]]
 
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
       - name: Install pinned GitHub CLI
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
+          test "$(git rev-parse HEAD)" = "$WORKFLOW_SHA"
           ./scripts/install-pinned-gh.sh "$RUNNER_TEMP/gh-cli"
           printf '%s\n' "$RUNNER_TEMP/gh-cli" >> "$GITHUB_PATH"
 
@@ -68,6 +70,7 @@ jobs:
         env:
           CANDIDATE_ASSET_URL: ${{ inputs.candidate_asset_url }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           candidate="$RUNNER_TEMP/runtime-pack-candidate-$CANDIDATE_SHA256.tar"
           [[ ! -e "$candidate" && ! -L "$candidate" ]]

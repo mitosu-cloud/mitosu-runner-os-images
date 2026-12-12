@@ -715,6 +715,38 @@ if grep -Fq 'actions/deploy-pages@' "$workflow"; then
 fi
 [[ -f $stage_workflow && ! -L $stage_workflow ]] ||
   fail 'protected candidate staging workflow is missing or unsafe'
+for source_workflow in "$stage_workflow" "$publish_workflow"; do
+  gate=$(awk '
+    /^      - name: Validate immutable inputs$/ { validating = 1; next }
+    /^      - name: Check out exact source revision$/ { checkout = reading; exit }
+    validating && /^        run: \|$/ { reading = 1; next }
+    reading && /^          / { print substr($0, 11) }
+    END { if (!checkout) exit 1 }
+  ' "$source_workflow") || fail "source validation must precede checkout in ${source_workflow##*/}"
+  # shellcheck disable=SC2016
+  grep -Fq 'ref: ${{ github.workflow_sha }}' "$source_workflow" ||
+    fail "checkout must be pinned to the workflow revision in ${source_workflow##*/}"
+  for requested_source in "$source_commit" 2222222222222222222222222222222222222222; do
+    if env -i PATH="$PATH" SOURCE_SHA="$requested_source" WORKFLOW_SHA="$source_commit" \
+      GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
+      CANDIDATE_ASSET_URL=https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/releases/assets/123 \
+      CANDIDATE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      RELEASE_TAG=v0.1 DISTRIBUTION=ubuntu-26.04 PROFILE=node \
+      ARCHITECTURE=amd64 ALLOW_EMULATED=false bash -euo pipefail -c "$gate"; then
+      [[ $requested_source == "$source_commit" ]] ||
+        fail "alternate source revision passed validation in ${source_workflow##*/}"
+    else
+      [[ $requested_source != "$source_commit" ]] ||
+        fail "matching source revision failed validation in ${source_workflow##*/}"
+    fi
+  done
+done
+pass 'candidate staging and workload publication bind the source before checkout'
+awk '
+  /^      - name:/ { download = ($0 == "      - name: Download and validate candidate") }
+  /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
+  END { if (total != 1 || scoped != 1) exit 1 }
+' "$stage_workflow" || fail 'candidate staging token is exposed outside candidate download'
 grep -Fq 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$stage_workflow" ||
   fail 'candidate staging does not use the dedicated ARM64 release lane'
 grep -Fq 'environment: runtime-release' "$stage_workflow" ||
