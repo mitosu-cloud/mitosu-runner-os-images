@@ -19,6 +19,12 @@ identity but cannot issue an official Mitosu runtime-pack signature.
 Do not claim byte-for-byte reproducibility or architecture support until CI has
 produced the corresponding rebuild comparison or native smoke evidence.
 
+The Runtime control TLS workflow runs the release TLS checks against the
+exact OpenShell commit in `locks/openshell.json` on native Linux AMD64 and
+ARM64. It runs on pull requests that change the lock or control image
+workflows and uses read-only permissions. Publication runs the same TLS
+checks again on its own runners.
+
 ## Runtime-pack release contract
 
 The runtime-pack scripts implement the byte-level contract consumed by

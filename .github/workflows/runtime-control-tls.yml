@@ -1,0 +1,72 @@
+name: Runtime control TLS
+
+on:
+  pull_request:
+    paths:
+      - locks/openshell.json
+      - .github/workflows/openshell-control-images.yml
+      - .github/workflows/runtime-control-tls.yml
+  push:
+    branches: [main]
+    paths:
+      - locks/openshell.json
+      - .github/workflows/openshell-control-images.yml
+      - .github/workflows/runtime-control-tls.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-control-tls-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  control-tls:
+    name: Control TLS (${{ matrix.architecture }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: locks
+
+      - name: Select the locked source revision
+        id: lock
+        run: |
+          revision=$(jq -er '.source_revision | select(test("^[a-f0-9]{40}$"))' locks/openshell.json)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mitosu-cloud/openshell
+          ref: ${{ steps.lock.outputs.revision }}
+          path: openshell
+          persist-credentials: false
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential cmake pkg-config
+          rustup toolchain install 1.95.0 --profile minimal
+
+      - name: Verify runtime control authentication
+        working-directory: openshell
+        env:
+          SOURCE_REVISION: ${{ steps.lock.outputs.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          printf 'Testing OpenShell %s on %s\n' "$SOURCE_REVISION" "$(uname -m)"
+          bash scripts/verify-runtime-control-tls.sh
