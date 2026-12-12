@@ -45,8 +45,10 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_TARGET_DIR: ${{ runner.temp }}/openshell-target
     steps:
+      - name: Set the runner-local build directory
+        run: printf 'CARGO_TARGET_DIR=%s/openshell-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
