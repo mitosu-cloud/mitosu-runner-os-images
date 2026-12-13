@@ -147,6 +147,8 @@ authenticates the rootfs bytes before inspection and never mounts the image
 or runs guest code. Run `python3 scripts/verify-runner-images.py
 verify-macos-rootfs /path/to/pack` with `zstd` and `debugfs` on PATH to
 perform the same filesystem qualification during assembly.
+For a local runner rehearsal, supply `--runner-lock /path/to/runner-candidate.json`
+after verifying that lock against the staged OCI archive.
 
 Set `target_os` to `linux` for AMD64 or ARM64. The protected job runs
 `verify-linux-rootfs /path/to/pack --runner-lock /path/to/verified-runner.json`

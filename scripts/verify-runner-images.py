@@ -534,7 +534,9 @@ if __name__ == "__main__":
     references = sub.add_parser("verify-pack-runner-lock")
     references.add_argument("directory", type=Path)
     references.add_argument("--runner-lock", type=Path, required=True)
-    sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
+    macos_rootfs = sub.add_parser("verify-macos-rootfs")
+    macos_rootfs.add_argument("directory", type=Path)
+    macos_rootfs.add_argument("--runner-lock", type=Path)
     linux_rootfs = sub.add_parser("verify-linux-rootfs")
     linux_rootfs.add_argument("directory", type=Path)
     linux_rootfs.add_argument("--runner-lock", type=Path, required=True)
@@ -568,6 +570,6 @@ if __name__ == "__main__":
         elif args.operation == "verify-linux-rootfs":
             verify_guest_rootfs(args.directory, load_runner_lock(args.runner_lock), "linux")
         else:
-            verify_guest_rootfs(args.directory, load_runner_lock(), "macos")
+            verify_guest_rootfs(args.directory, load_runner_lock(args.runner_lock), "macos")
     except (KeyError, TypeError, ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
         sys.exit(str(error))
