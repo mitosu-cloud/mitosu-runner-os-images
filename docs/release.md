@@ -90,6 +90,29 @@ commit. The supervisor must also contain the driver's
 `--parent-liveness-stdin` contract. Reused or merely asserted embedded bytes are
 rejected before the signing key is injected.
 
+On Apple Silicon, use the signed libkrun libraries from the native producer
+and the reviewed native `umoci` binary. Set `MITOSU_MACOS_APPLICATION_IDENTITY`
+to the Tlaloc Developer ID Application identity. Use the OpenShell checkout's
+pinned Rust toolchain, Zig and `cargo-zigbuild`, with `zstd` on `PATH`.
+
+```sh
+python3 scripts/build-macos-openshell-driver.py \
+  --openshell-source "$OPENSHELL_CHECKOUT" \
+  --libraries "$SIGNED_LIBKRUN_DIRECTORY" \
+  --umoci "$UMOCI_BINARY" \
+  --output "$DRIVER_OUTPUT"
+```
+
+The producer checks out the commit from `locks/openshell.json` in a temporary
+directory with a fresh Cargo target directory. It checks the locked Cargo
+dependencies for macOS and ARM64 Linux first. It runs the locked source's
+supervisor bundle script, signs the Mac supervisor before embedding it,
+signs the driver, and checks the six embedded payloads. Supply the resulting
+`openshell-driver-vm` and `openshell-driver-vm-provenance.json` as the
+`openshell_driver_vm` and `openshell_driver_vm_provenance` pack artifacts.
+The subsequent protected workflow still checks the reviewed OCI references
+and approved archive before signing the runtime pack.
+
 Set the protected workflow's `target_os` to `macos` for an Apple Silicon
 candidate. The pack must carry the ARM64 OpenShell driver with the macOS
 embedded libraries, the native libkrun VM host and libraries, the scoped

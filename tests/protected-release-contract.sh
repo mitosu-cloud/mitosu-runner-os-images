@@ -20,6 +20,30 @@ pass() {
   printf 'ok - %s\n' "$1"
 }
 
+python3 - "$REPOSITORY_ROOT/scripts/build-macos-openshell-driver.py" <<'PY'
+import runpy
+import struct
+import sys
+
+check_guest = runpy.run_path(sys.argv[1])['check_guest']
+guest = bytearray(64 + 56)
+guest[:7] = b'\x7fELF\x02\x01\x01'
+struct.pack_into('<HH', guest, 16, 2, 183)
+struct.pack_into('<Q14xHH', guest, 32, 64, 56, 1)
+struct.pack_into('<I', guest, 64, 1)
+check_guest(guest, 'VM fixture')
+for field, offset, value in (('<H', 18, 62), ('<I', 64, 3), ('<H', 56, 2)):
+    invalid = bytearray(guest)
+    struct.pack_into(field, invalid, offset, value)
+    try:
+        check_guest(invalid, 'VM fixture')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('macOS driver producer accepted an incompatible Linux payload')
+PY
+pass 'macOS driver producer requires complete static ARM64 Linux guest executables'
+
 python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import plistlib
 import runpy
