@@ -59,25 +59,28 @@ SH
 chmod 0700 "$staging/signing-check-bin/openssl"
 sign_dual=("$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$pq_pack"
   --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" --source "$pq_pack")
-(
-  REAL_OPENSSL=$(command -v openssl)
-  export REAL_OPENSSL SIGNING_ATTEMPT="$staging/signing-attempt"
-  export PATH="$staging/signing-check-bin:$PATH"
-  if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/other.der" \
-    "${sign_dual[@]}" >"$staging/wrong-signing-key.log" 2>&1; then
-    fail 'signer accepted a different ML-DSA-87 private key'
-  fi
-  grep -Fq 'ML-DSA-87 signing key differs from the pinned release key' "$staging/wrong-signing-key.log" ||
-    fail 'signer refused the ML-DSA-87 key for an unrelated reason'
-  if MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$(printf '%064d' 0)" \
-    MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
-    "${sign_dual[@]}" >"$staging/wrong-signing-key.log" 2>&1; then
-    fail 'signer accepted a different Ed25519 private key'
-  fi
-  grep -Fq 'Ed25519 signing key differs from the approved release key' "$staging/wrong-signing-key.log" ||
-    fail 'signer refused the Ed25519 key for an unrelated reason'
-  [[ ! -e $SIGNING_ATTEMPT ]] || fail 'a signature was attempted before verifying both key pins'
-)
+real_openssl=$(command -v openssl)
+check_signing_attempt() {
+  local marker=$1
+  shift
+  REAL_OPENSSL="$real_openssl" SIGNING_ATTEMPT="$marker" PATH="$staging/signing-check-bin:$PATH" "$@"
+}
+
+signing_attempt="$staging/signing-attempt"
+if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/other.der" \
+  check_signing_attempt "$signing_attempt" "${sign_dual[@]}" >"$staging/wrong-signing-key.log" 2>&1; then
+  fail 'signer accepted a different ML-DSA-87 private key'
+fi
+grep -Fq 'ML-DSA-87 signing key differs from the pinned release key' "$staging/wrong-signing-key.log" || \
+  fail 'signer refused the ML-DSA-87 key for an unrelated reason'
+if MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$(printf '%064d' 0)" \
+  MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+  check_signing_attempt "$signing_attempt" "${sign_dual[@]}" >"$staging/wrong-signing-key.log" 2>&1; then
+  fail 'signer accepted a different Ed25519 private key'
+fi
+grep -Fq 'Ed25519 signing key differs from the approved release key' "$staging/wrong-signing-key.log" || \
+  fail 'signer refused the Ed25519 key for an unrelated reason'
+[[ ! -e $signing_attempt ]] || fail 'a signature was attempted before verifying both key pins'
 [[ ! -e $pq_pack/manifest.sig && ! -e $pq_pack/manifest.ml-dsa-87.sig && ! -e $pq_pack.signing-lock ]] ||
   fail 'failed signing attempt left partial output or a lock'
 pass 'both signing pins are verified before either signature is attempted'
@@ -156,24 +159,20 @@ for fixture in duplicate nested fraction oversize; do
 done
 
 install -m 0444 -- "$staging/duplicate.json" "$ambiguous_pack/manifest.json"
-(
-  REAL_OPENSSL=$(command -v openssl)
-  export REAL_OPENSSL SIGNING_ATTEMPT="$staging/ambiguous-signing-attempt"
-  export PATH="$staging/signing-check-bin:$PATH"
-  if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
-    "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$ambiguous_pack" \
-    --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
-    --source "$ambiguous_pack" >"$staging/ambiguous-signing.log" 2>&1; then
-    fail 'signer accepted a manifest with duplicate fields'
-  fi
-  grep -Fq 'duplicate manifest field' "$staging/ambiguous-signing.log" || \
-    fail 'signer refused the manifest for the wrong reason'
-  [[ ! -e $SIGNING_ATTEMPT ]] || fail 'a signature was attempted on the ambiguous manifest'
-)
+ambiguous_signing_attempt="$staging/ambiguous-signing-attempt"
+if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+  check_signing_attempt "$ambiguous_signing_attempt" "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
+  --pack-dir "$ambiguous_pack" --private-key "$staging/signing-key.pem" \
+  --ml-dsa-87-private-key "$staging/pq.pem" --source "$ambiguous_pack" \
+  >"$staging/ambiguous-signing.log" 2>&1; then
+  fail 'signer accepted a manifest with duplicate fields'
+fi
+grep -Fq 'duplicate manifest field' "$staging/ambiguous-signing.log" || \
+  fail 'signer refused the manifest for the wrong reason'
+[[ ! -e $ambiguous_signing_attempt ]] || fail 'a signature was attempted on the ambiguous manifest'
 [[ ! -e $ambiguous_pack/manifest.sig && ! -e $ambiguous_pack/manifest.ml-dsa-87.sig && \
    ! -e $ambiguous_pack.signing-lock ]] || fail 'ambiguous manifest left partial signatures or a lock'
 pass 'candidate validation and signing refuse ambiguous or oversized manifest bytes'
-
 
 MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
   "${sign_dual[@]}" >/dev/null
