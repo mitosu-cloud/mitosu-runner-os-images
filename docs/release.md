@@ -264,7 +264,9 @@ stops before protected signing. Supply the binding as
 Before signing, verify the SLSA build provenance for each immutable image
 against its producer workflow. Workloads use the runner OS publication workflow.
 OpenShell control images use the control-image workflow in this repository or
-the runtime-image workflow in the OpenShell fork. Producers verify their own
+the runtime-image workflow in the OpenShell fork. The pack verifier requires
+the attestation certificate's source ref to be `refs/heads/main`, the branch
+allowed by both `runtime-release` environments. Producers verify their own
 attestations against the workflow path and exact workflow revision before
 emitting a release report.
 

@@ -605,9 +605,8 @@ mkdir -m 0700 "$staging/provenance-bin" "$staging/provenance-fixture"
 cat >"$staging/provenance-bin/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $# == 9 && $1 == attestation && $2 == verify ]]
-[[ $4 == --repo && $6 == --signer-workflow && $8 == --predicate-type ]]
-[[ $9 == https://slsa.dev/provenance/v1 ]]
+[[ $1 == attestation && $2 == verify ]]
+[[ $4 == --repo && $6 == --signer-workflow ]]
 [[ $7 == "$5/.github/workflows/"* ]]
 printf '%s %s\n' "$3" "$7" >> "$FIXTURE_PROVENANCE_CALLS"
 case "$3" in
@@ -622,6 +621,12 @@ case "$3" in
     ;;
   *) exit 1 ;;
 esac
+shift 7
+if [[ $1 == --source-ref ]]; then
+  [[ $2 == "${FIXTURE_PROVENANCE_REF:-refs/heads/main}" ]]
+  shift 2
+fi
+[[ $# == 2 && $1 == --predicate-type && $2 == https://slsa.dev/provenance/v1 ]]
 [[ ${FIXTURE_PROVENANCE_ALLOWED:-true} == true ]]
 EOF
 chmod 0700 "$staging/provenance-bin/gh"
@@ -643,6 +648,17 @@ if FIXTURE_PROVENANCE_ALLOWED=false run_provenance_fixture; then
   fail 'runtime image provenance verification tolerated a rejected producer'
 fi
 cp "$provenance_manifest" "$staging/provenance-original.json"
+for image in runner-os openshell-supervisor openshell-sandbox; do
+  jq -e --arg image "$image" '
+    .oci_images |= map(select(.reference | startswith("ghcr.io/mitosu-cloud/" + $image + "@")))
+    | select((.oci_images | length) == 1)
+  ' "$staging/provenance-original.json" > "$provenance_manifest"
+  for source_ref in refs/heads/security/post-quantum refs/tags/runtime-image; do
+    if FIXTURE_PROVENANCE_REF="$source_ref" run_provenance_fixture >/dev/null 2>&1; then
+      fail "runtime image provenance accepted $image from $source_ref"
+    fi
+  done
+done
 for ref in 'ghcr.io/mitosu-cloud/runner-os:latest' \
            "ghcr.io/mitosu-cloud/other@sha256:$digest"; do
   jq -n --arg ref "$ref" '{oci_images: [{reference: $ref}]}' > "$provenance_manifest"
@@ -654,7 +670,7 @@ jq '.oci_images += [{reference: null}]' "$staging/provenance-original.json" > "$
 if run_provenance_fixture >/dev/null 2>&1; then
   fail 'runtime image provenance verification ignored an invalid image reference'
 fi
-pass 'runtime image provenance is restricted to the approved producer workflows'
+pass 'runtime image provenance is restricted to the approved producer workflows on main'
 
 stage_workflow="$REPOSITORY_ROOT/.github/workflows/stage-runtime-pack-candidate.yml"
 publish_workflow="$REPOSITORY_ROOT/.github/workflows/self-hosted-publish.yml"

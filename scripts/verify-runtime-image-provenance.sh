@@ -29,6 +29,7 @@ verify_image() {
   local reference=$1 repository=$2 workflow=$3
   gh attestation verify "oci://$reference" --repo "$repository" \
     --signer-workflow "$repository/.github/workflows/$workflow" \
+    --source-ref refs/heads/main \
     --predicate-type https://slsa.dev/provenance/v1
 }
 
