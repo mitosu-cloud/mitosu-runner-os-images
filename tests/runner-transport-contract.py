@@ -438,6 +438,10 @@ class ReleaseWorkloadPlatforms(unittest.TestCase):
 
 
 class MacGuestRootfs(unittest.TestCase):
+    target_os = "macos"
+    guest_arch = "aarch64"
+    platform = "arm64"
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="runner-guest-test-")
         self.addCleanup(temporary.cleanup)
@@ -445,9 +449,9 @@ class MacGuestRootfs(unittest.TestCase):
         self.pack = self.directory / "pack"
         self.pack.mkdir()
         self.lock = images.load_runner_lock()
-        self.runner = b"expected ARM64 runner bytes"
-        self.lock["binary_sha256"]["arm64"] = hashlib.sha256(self.runner).hexdigest()
-        self.manifest = dict(target_os="macos", target_arch="aarch64", oci_images=[], artifacts=[])
+        self.runner = b"expected native runner bytes"
+        self.lock["binary_sha256"][self.platform] = hashlib.sha256(self.runner).hexdigest()
+        self.manifest = dict(target_os=self.target_os, target_arch=self.guest_arch, oci_images=[], artifacts=[])
         self.make_workload("ubuntu-26.04-node", compressed=False)
         self.make_workload("ubuntu-26.04-python", compressed=True)
 
@@ -462,19 +466,19 @@ class MacGuestRootfs(unittest.TestCase):
             marker_path = files / images.MARKER.lstrip("/")
             marker_path.parent.mkdir(parents=True)
             image_marker = json.loads((ROOT / "tests/common/image-marker.valid.json").read_bytes())
-            image_marker.update(image_id=image_id, architecture="arm64",
+            image_marker.update(image_id=image_id, architecture=self.platform,
                                 runner_source_digest=self.lock["repository"] + "@" + self.lock["index_digest"])
             approved = json.dumps(image_marker).encode()
             marker_path.write_bytes(approved if marker else approved + b" ")
             claim = {key: image_marker[key] for key in (
                 "image_id", "profile_revision", "runner_protocol", "runner_transport",
                 "runner_source_digest", "toolchains", "capabilities")}
-            claim.update(tool_uid=1000, tool_gid=1000, guest_target="linux_aarch64",
+            claim.update(tool_uid=1000, tool_gid=1000, guest_target=f"linux_{self.guest_arch}",
                          marker_sha256=hashlib.sha256(approved).hexdigest())
             reference = "ghcr.io/mitosu-cloud/runner-os@sha256:" + (
                 "1" if image_id.endswith("-node") else "2") * 64
             record = {"reference": reference, "attestation": claim}
-            name = f"runner_rootfs_{image_id}_aarch64"
+            name = self.rootfs_name(image_id)
             disk = self.directory / f"{name}.ext4"
             disk.unlink(missing_ok=True)
             subprocess.run(["mke2fs", "-q", "-t", "ext4", "-d", files, disk, "16M"],
@@ -484,7 +488,7 @@ class MacGuestRootfs(unittest.TestCase):
         binding = {
             "schema_version": 1,
             "image_reference": reference,
-            "guest_arch": "aarch64",
+            "guest_arch": self.guest_arch,
             "marker_sha256": claim["marker_sha256"],
             "rootfs_sha256": artifact["sha256"],
             "tool_uid": claim["tool_uid"],
@@ -513,15 +517,18 @@ class MacGuestRootfs(unittest.TestCase):
     def artifact(self, name):
         return next(item for item in self.manifest["artifacts"] if item["name"] == name)
 
+    def rootfs_name(self, image_id):
+        return f"runner_rootfs_{image_id}_{self.guest_arch}"
+
     def verify(self):
         (self.pack / "manifest.json").write_text(json.dumps(self.manifest))
-        images.verify_macos_rootfs(self.pack, self.lock)
+        images.verify_guest_rootfs(self.pack, self.lock, self.target_os)
 
     def test_reads_raw_and_compressed_ext4_contents(self):
         self.verify()
 
     def test_rehashed_rootfs_with_alternate_runner_is_rejected(self):
-        self.runner = b"wrong ARM64 runner bytes"
+        self.runner = b"wrong native runner bytes"
         self.make_workload("ubuntu-26.04-python", compressed=True)
         with self.assertRaisesRegex(ValueError, "runner binary hash mismatch"):
             self.verify()
@@ -539,7 +546,7 @@ class MacGuestRootfs(unittest.TestCase):
                     self.verify()
 
     def test_zstd_frames_are_pinned_and_bounded(self):
-        artifact = self.artifact("runner_rootfs_ubuntu-26.04-python_aarch64")
+        artifact = self.artifact(self.rootfs_name("ubuntu-26.04-python"))
         source = self.pack / artifact["transport"]["path"]
         source.write_bytes(source.read_bytes() * 2)
         with self.assertRaisesRegex(ValueError, "exceeds its declared size"):
@@ -552,7 +559,7 @@ class MacGuestRootfs(unittest.TestCase):
             self.verify()
 
     def test_binding_is_required_and_unique(self):
-        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        name = self.rootfs_name("ubuntu-26.04-node") + "_binding"
         original = self.artifact(name)
         self.manifest["artifacts"].remove(original)
         with self.assertRaisesRegex(ValueError, "exactly one guest artifact"):
@@ -562,13 +569,13 @@ class MacGuestRootfs(unittest.TestCase):
             self.verify()
 
     def test_rehashed_binding_must_match_the_root_and_oci_identity(self):
-        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        name = self.rootfs_name("ubuntu-26.04-node") + "_binding"
         original = json.loads((self.pack / name).read_bytes())
         for key, replacement in [
             ("schema_version", True),
             ("rootfs_sha256", "f" * 64),
             ("image_reference", "ghcr.io/mitosu-cloud/runner-os@sha256:" + "f" * 64),
-            ("guest_arch", "x86_64"),
+            ("guest_arch", "aarch64" if self.guest_arch == "x86_64" else "x86_64"),
             ("marker_sha256", "f" * 64),
             ("tool_uid", 1001),
             ("tool_gid", 1001),
@@ -581,7 +588,7 @@ class MacGuestRootfs(unittest.TestCase):
                     self.verify()
 
     def test_binding_snapshot_rejects_duplicate_fields_and_oversized_data(self):
-        name = "runner_rootfs_ubuntu-26.04-node_aarch64_binding"
+        name = self.rootfs_name("ubuntu-26.04-node") + "_binding"
         original = (self.pack / name).read_bytes()
         duplicate = b'{"schema_version": 1, ' + original[1:]
         self.write_artifact(name, duplicate, compressed=False)
@@ -592,7 +599,7 @@ class MacGuestRootfs(unittest.TestCase):
             self.verify()
 
     def test_binding_transport_has_a_small_independent_size_limit(self):
-        name = "runner_rootfs_ubuntu-26.04-python_aarch64_binding"
+        name = self.rootfs_name("ubuntu-26.04-python") + "_binding"
         self.artifact(name)["transport"]["size"] = images.MAX_VM_BINDING_TRANSPORT_BYTES + 1
         with self.assertRaisesRegex(ValueError, "invalid guest artifact transport"):
             self.verify()
@@ -601,6 +608,16 @@ class MacGuestRootfs(unittest.TestCase):
         self.manifest["oci_images"].pop()
         with self.assertRaisesRegex(ValueError, "Node and Python workloads"):
             self.verify()
+
+
+class LinuxArmGuestRootfs(MacGuestRootfs):
+    target_os = "linux"
+
+
+class LinuxAmdGuestRootfs(MacGuestRootfs):
+    target_os = "linux"
+    guest_arch = "x86_64"
+    platform = "amd64"
 
 
 class RunnerQualification(unittest.TestCase):

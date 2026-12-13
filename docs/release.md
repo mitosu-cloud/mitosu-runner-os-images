@@ -84,9 +84,11 @@ Production OpenShell packs must also contain
 schema 2, a clean source commit shared by the driver and its source-sensitive
 embedded runtime, and an explicit fresh supervisor-bundle build. It locates
 each declared compressed runtime payload inside the driver, verifies both its
-compressed and expanded identity without executing candidate code, and checks
-that the embedded supervisor and sandbox versions identify the same source
-commit. The supervisor must also contain the driver's
+compressed and expanded identity without executing candidate code, and
+checks the actual platform and file type of the driver and embedded
+components. The Linux sandbox, VM init and guest `umoci` must be static.
+The supervisor and sandbox versions must identify the same source commit.
+The supervisor must also contain the driver's
 `--parent-liveness-stdin` contract. Reused or merely asserted embedded bytes are
 rejected before the signing key is injected.
 
@@ -119,19 +121,22 @@ all six embedded payloads on both platforms. Supply the resulting
 The subsequent protected workflow still checks the reviewed OCI references
 and approved archive before signing the runtime pack.
 
-Set the protected workflow's `target_os` to `macos` for an Apple Silicon
-candidate. The pack must carry the ARM64 OpenShell driver with the macOS
-embedded libraries, the native libkrun VM host and libraries, the scoped
-sync binding, and both attested ARM64 workload rootfs images and their
-bindings. Sign the native executables before assembling the pack so the
-bindings identify the final bytes. Before the release signing job can run,
+Production packs include the OpenShell driver and the separate native
+libkrun VM host and libraries. Include the scoped-sync binding for those
+host and library bytes, and both attested Node and Python workload rootfs
+images with their bindings. The embedded OpenShell libraries can use
+a separate library build.
+
+Set the protected workflow's `target_os` to `macos` for Apple Silicon.
+Sign the native executables before assembling the pack so the bindings
+identify the final bytes. Before the release signing job can run,
 an Apple Silicon verifier checks the staged archive against both approved
 hashes without running its payloads.
 It requires a valid Tlaloc Developer ID Application signature and the
 Hypervisor entitlement on both VM executables. It also checks the same
-team's signature on `libkrun` and `libkrunfw`, both as standalone artifacts
-and inside the OpenShell driver. Sign the libraries before compression and
-embedding so the recorded hashes cover the bytes the hardened VM will load.
+team's signature on the embedded supervisor, as well as standalone and
+embedded `libkrun` and `libkrunfw`. Sign these components before compression
+and embedding so the recorded hashes cover the bytes the hardened VM will load.
 The verifier requests XML from `codesign` and requires the entitlement to be
 boolean true. The native job also reads the packaged Node and Python ext4
 filesystems using read-only `debugfs`. It compares each guest's image marker
@@ -140,10 +145,15 @@ ARM64 hybrid-transport lock. The job
 authenticates the rootfs bytes before inspection and never mounts the image
 or runs guest code. Run `python3 scripts/verify-runner-images.py
 verify-macos-rootfs /path/to/pack` with `zstd` and `debugfs` on PATH to
-perform the same filesystem qualification during assembly. The Linux release path keeps
-the existing independent archive approval and provenance checks. The signer
-uses one private copy of the approved manifest for both detached signatures
-on either platform.
+perform the same filesystem qualification during assembly.
+
+Set `target_os` to `linux` for AMD64 or ARM64. The protected job runs
+`verify-linux-rootfs /path/to/pack --runner-lock /path/to/verified-runner.json`
+with the independently authenticated runner lock. It reads each ext4 image
+without mounting it, checks the signed binding and marker, and verifies
+that the packaged runner matches the locked hybrid-transport binary for
+the selected architecture. The signer uses one private copy of the
+approved manifest for both detached signatures on either platform.
 
 The agent authenticates transport bytes before bounded in-process expansion,
 then verifies expanded bytes before atomic publication. Its storage admission

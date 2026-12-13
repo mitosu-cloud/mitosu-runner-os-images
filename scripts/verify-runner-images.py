@@ -23,7 +23,7 @@ MAX_ROOTFS_BYTES = 32 * 1024**3
 MAX_VM_BINDING_BYTES = 16 * 1024
 MAX_VM_BINDING_TRANSPORT_BYTES = 64 * 1024
 GITHUB_ASSET_LIMIT = 2 * 1024**3
-MAC_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
+VM_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
 RUNNER_FILE_LIMIT = 128 << 20
 OCI_METADATA_LIMIT = 64 << 10
 
@@ -380,12 +380,12 @@ def unique_json_fields(pairs):
     return fields
 
 
-def verify_vm_binding(directory, artifact, entry, rootfs):
+def verify_vm_binding(directory, artifact, entry, rootfs, guest_arch):
     attestation = entry["attestation"]
     expected = {
         "schema_version": 1,
         "image_reference": entry["reference"],
-        "guest_arch": "aarch64",
+        "guest_arch": guest_arch,
         "marker_sha256": attestation["marker_sha256"],
         "rootfs_sha256": rootfs["sha256"],
         "tool_uid": attestation["tool_uid"],
@@ -400,15 +400,17 @@ def verify_vm_binding(directory, artifact, entry, rootfs):
             "VM rootfs binding does not match the packaged disk and attested image")
 
 
-def verify_macos_rootfs(directory, lock):
+def verify_guest_rootfs(directory, lock, target_os):
     manifest = json.loads((directory / "manifest.json").read_bytes())
-    require((manifest["target_os"], manifest["target_arch"]) == ("macos", "aarch64"),
-            "rootfs qualification requires a macOS ARM64 runtime pack")
-    workloads = [entry for entry in manifest["oci_images"]
-                 if entry.get("attestation") is not None]
+    guest_arch = manifest["target_arch"]
+    architectures = {"x86_64": "amd64", "aarch64": "arm64"}
+    require(manifest["target_os"] == target_os and guest_arch in architectures
+            and (target_os == "linux" or guest_arch == "aarch64"),
+            f"rootfs qualification requires a supported {target_os} runtime pack")
+    workloads = locked_workloads(manifest, lock)
     ids = {entry["attestation"]["image_id"] for entry in workloads}
-    require(MAC_WORKLOADS <= ids and len(ids) == len(workloads),
-            "macOS rootfs requires distinct attested Node and Python workloads")
+    require(VM_WORKLOADS <= ids and len(ids) == len(workloads),
+            "VM rootfs requires distinct attested Node and Python workloads")
     artifacts = manifest["artifacts"]
 
     def required_artifact(name):
@@ -418,15 +420,15 @@ def verify_macos_rootfs(directory, lock):
 
     for entry in workloads:
         record = entry["attestation"]
-        name = f"runner_rootfs_{record['image_id']}_aarch64"
+        name = f"runner_rootfs_{record['image_id']}_{guest_arch}"
         rootfs = required_artifact(name)
         binding = required_artifact(name + "_binding")
-        verify_vm_binding(directory, binding, entry, rootfs)
+        verify_vm_binding(directory, binding, entry, rootfs, guest_arch)
         with verified_artifact(directory, rootfs, MAX_ROOTFS_BYTES) as disk:
             def reader(path, limit, keep_bytes=False):
                 return read_guest_file(disk, path, limit, keep_bytes=keep_bytes)
 
-            verify_workload_files(reader, "arm64", record, lock)
+            verify_workload_files(reader, architectures[guest_arch], record, lock)
         print("Verified packaged runner, image marker, and rootfs binding in", name)
 
 
@@ -522,6 +524,9 @@ if __name__ == "__main__":
     references.add_argument("directory", type=Path)
     references.add_argument("--runner-lock", type=Path, required=True)
     sub.add_parser("verify-macos-rootfs").add_argument("directory", type=Path)
+    linux_rootfs = sub.add_parser("verify-linux-rootfs")
+    linux_rootfs.add_argument("directory", type=Path)
+    linux_rootfs.add_argument("--runner-lock", type=Path, required=True)
     local = sub.add_parser("verify-local-amd64", help="inspect an already installed image without starting it")
     local.add_argument("reference")
     local.add_argument("approved_workload", type=json.loads)
@@ -549,7 +554,9 @@ if __name__ == "__main__":
         elif args.operation == "verify-local-amd64":
             verify_local_amd64(args.reference, args.approved_workload, args.lock_json)
             print("Verified local linux/amd64 workload runner bytes")
+        elif args.operation == "verify-linux-rootfs":
+            verify_guest_rootfs(args.directory, load_runner_lock(args.runner_lock), "linux")
         else:
-            verify_macos_rootfs(args.directory, load_runner_lock())
+            verify_guest_rootfs(args.directory, load_runner_lock(), "macos")
     except (KeyError, TypeError, ValueError, OSError, tarfile.TarError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

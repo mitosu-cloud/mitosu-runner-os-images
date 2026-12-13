@@ -20,7 +20,7 @@ pass() {
   printf 'ok - %s\n' "$1"
 }
 
-python3 - "$REPOSITORY_ROOT/scripts/build-openshell-driver.py" <<'PY'
+python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import runpy
 import struct
 import sys
@@ -33,8 +33,8 @@ for architecture, machine, foreign in [('x86_64', 62, 183), ('aarch64', 183, 62)
     guest = bytearray(64 + 2 * 56 + 32)
     guest[:7] = b'\x7fELF\x02\x01\x01'
     struct.pack_into('<HH', guest, 16, 2, machine)
-    struct.pack_into('<Q14xHH', guest, 32, 64, 56, 2)
-    struct.pack_into('<I', guest, 64, 1)
+    struct.pack_into('<QQ14xHH', guest, 24, 0x401000, 64, 56, 2)
+    struct.pack_into('<IIQQ8xQQ', guest, 64, 1, 5, 176, 0x401000, 16, 16)
     check_elf(guest, 'VM fixture', architecture, static=True)
     for field, offset, value in (('<H', 18, foreign), ('<I', 120, 3), ('<H', 56, 9)):
         invalid = bytearray(guest)
@@ -50,8 +50,11 @@ for architecture, machine, foreign in [('x86_64', 62, 183), ('aarch64', 183, 62)
         check_elf(guest, 'libkrun fixture', architecture, shared=True)
     struct.pack_into('<H', guest, 16, 3)
     check_elf(guest, 'libkrun fixture', architecture, shared=True)
+    struct.pack_into('<Q', guest, 24, 0)
+    with assertions.assertRaisesRegex(ValueError, 'no executable ELF entry point'):
+        check_elf(guest, 'non-executable shared object fixture', architecture)
 PY
-pass 'driver producer validates native Linux inputs and requires static guests on both architectures'
+pass 'driver producer and release verifier share native Linux and static guest checks'
 
 python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import plistlib
@@ -62,7 +65,7 @@ from unittest.mock import patch
 
 verifier = runpy.run_path(sys.argv[1])
 verify = verifier['verify_darwin_signature']
-fixture = verifier['ARM64_MACHO']
+fixture = verifier['ARM64_MACHO'] + bytes.fromhex('0000000002000000') + b'\0' * 16
 hypervisor = 'com.apple.security.hypervisor'
 
 for attributes in ({hypervisor: True}, {}, {hypervisor: False}, {hypervisor: 'true'}):
@@ -86,17 +89,42 @@ pass 'Darwin signature verification requests XML and requires a boolean Hypervis
 
 source_commit=1111111111111111111111111111111111111111
 source_version=0.1.0+g111111111
-printf '#!/bin/sh\nprintf "driver fixture %s\\n"\n' "$source_version" >"$staging/openshell-driver-vm"
-chmod 0755 -- "$staging/openshell-driver-vm"
 embedded="$staging/embedded-runtime"
 mkdir -m 0700 -- "$embedded"
-printf 'libkrun fixture\n' >"$embedded/libkrun.so"
-printf 'libkrunfw fixture\n' >"$embedded/libkrunfw.so.5"
-printf 'openshell-sandbox fixture %s\n' "$source_version" >"$embedded/openshell-sandbox"
-printf 'openshell-supervisor fixture %s --parent-liveness-stdin\n' \
-  "$source_version" >"$embedded/openshell-supervisor"
-printf 'openshell-vm-init fixture\n' >"$embedded/openshell-vm-init"
-printf 'umoci fixture\n' >"$embedded/umoci"
+python3 - "$staging" "$source_version" <<'PY'
+from pathlib import Path
+import struct
+import sys
+
+staging = Path(sys.argv[1])
+version = sys.argv[2].encode()
+
+def elf(payload, *, shared=False):
+    header = bytearray(64 + 56)
+    header[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HH", header, 16, 3 if shared else 2, 62)
+    struct.pack_into("<QQ14xHH", header, 24, 0 if shared else 0x401000, 64, 56, 1)
+    struct.pack_into("<IIQQ8xQQ", header, 64, 1, 5, 120, 0x401000, len(payload), len(payload))
+    return header + payload
+
+driver = staging / "openshell-driver-vm"
+driver.write_bytes(elf(version))
+driver.chmod(0o755)
+embedded = staging / "embedded-runtime"
+for name in ("libkrun.so", "libkrunfw.so.5"):
+    (embedded / name).write_bytes(elf(name.encode(), shared=True))
+for name, payload in {
+    "openshell-sandbox": version,
+    "openshell-supervisor": version + b" --parent-liveness-stdin",
+    "openshell-vm-init": b"VM init fixture",
+    "umoci": b"OCI unpacker fixture",
+}.items():
+    (embedded / name).write_bytes(elf(payload))
+(staging / "runner_vm_host").write_bytes(elf(b"separate host fixture"))
+(staging / "runner_vm_host").chmod(0o755)
+(staging / "libkrun").write_bytes(elf(b"separate VM library fixture", shared=True))
+(staging / "libkrunfw").write_bytes(elf(b"separate VM firmware fixture", shared=True))
+PY
 for embedded_name in \
   libkrun.so libkrunfw.so.5 openshell-sandbox openshell-supervisor openshell-vm-init umoci; do
   zstd --quiet --force "$embedded/$embedded_name" -o "$embedded/$embedded_name.zst"
@@ -225,6 +253,31 @@ cat >"$staging/oci-images.json" <<EOF
 ]
 EOF
 
+linux_vm_artifacts=(
+  --artifact runner_vm_host "$staging/runner_vm_host" bin/runner_vm_host true
+  --artifact libkrun "$staging/libkrun" lib/libkrun.so false
+  --artifact libkrunfw "$staging/libkrunfw" lib/libkrunfw.so.5 false
+  --artifact libkrun_runtime_binding "$staging/libkrun_runtime_binding" bin/libkrun-runtime.json false
+)
+jq -n --arg worker "$(sha256_file "$staging/runner_vm_host")" \
+  --arg library "$(sha256_file "$staging/libkrun")" '
+    {scoped_sync_abi:1,stage_isolation_abi:1,dirty_object_limit_per_writable_device:128,
+     worker_sha256:$worker,library_sha256:$library}
+  ' >"$staging/libkrun_runtime_binding"
+while IFS= read -r entry; do
+  image_id=$(jq -er '.attestation.image_id' <<<"$entry")
+  rootfs="runner_rootfs_${image_id}_x86_64"
+  printf '%s\n' "$rootfs" >"$staging/$rootfs"
+  jq --arg sha "$(sha256_file "$staging/$rootfs")" '
+    {schema_version:1,guest_arch:"x86_64",image_reference:.reference,rootfs_sha256:$sha}
+    + (.attestation | {marker_sha256,tool_uid,tool_gid})
+  ' <<<"$entry" >"$staging/${rootfs}_binding"
+  linux_vm_artifacts+=(
+    --artifact "$rootfs" "$staging/$rootfs" "vm/$rootfs" false
+    --artifact "${rootfs}_binding" "$staging/${rootfs}_binding" "vm/${rootfs}_binding" false
+  )
+done < <(jq -c '.[] | select(.attestation != null)' "$staging/oci-images.json")
+
 pack="$staging/pack"
 "$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
   --output "$pack" \
@@ -234,6 +287,7 @@ pack="$staging/pack"
   --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
   --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false \
+  "${linux_vm_artifacts[@]}" \
   >/dev/null
 # Exercise the release gate with a private copy of its reviewed source inputs.
 qualified="$staging/qualified-source"
@@ -301,18 +355,112 @@ compressed_pack="$staging/compressed-production"
   --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
   --compression zstd \
   --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
-  --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false >/dev/null
+  --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/openshell-driver-vm-provenance.json false \
+  "${linux_vm_artifacts[@]}" >/dev/null
 "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$compressed_pack" --github-release >/dev/null
 if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" --github-release >/dev/null 2>&1; then
   fail 'GitHub Release validator accepted uncompressed source paths'
 fi
 pass 'production GitHub packs require compressed flat assets and preserve workload attestations'
 
+linux_validator="$qualified/scripts/validate-production-runtime-pack.sh"
+relabelled_pack="$staging/relabelled-production"
+cp -R "$pack" "$relabelled_pack"
+chmod u+w "$relabelled_pack/manifest.json"
+jq '.target_arch = "aarch64"' "$pack/manifest.json" >"$relabelled_pack/manifest.json"
+if "$linux_validator" --pack-dir "$relabelled_pack" >"$staging/relabelled.log" 2>&1; then
+  fail 'Linux pack accepted an AMD64 executable under an ARM64 manifest'
+fi
+grep -Fq 'OpenShell VM driver must be a Linux aarch64 ELF' "$staging/relabelled.log" ||
+  fail 'native driver mismatch was rejected for an unrelated reason'
+
+foreign_guest="$staging/foreign-guest-production"
+python3 - "$staging" "$pack" "$foreign_guest" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+staging, original, pack = map(Path, sys.argv[1:])
+shutil.copytree(original, pack)
+manifest_path = pack / "manifest.json"
+manifest = json.loads(manifest_path.read_text())
+entries = {item["name"]: item for item in manifest["artifacts"]}
+
+def rewrite(name, data):
+    item = entries[name]
+    destination = pack / item["path"]
+    destination.chmod(0o755 if item["executable"] else 0o644)
+    destination.write_bytes(data)
+    destination.chmod(0o555 if item["executable"] else 0o444)
+    item.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+embedded = staging / "embedded-runtime"
+guest = bytearray((embedded / "openshell-sandbox").read_bytes())
+struct.pack_into("<H", guest, 18, 183)
+compressed = subprocess.check_output(["zstd", "--quiet", "--stdout"], input=guest)
+driver = (pack / entries["openshell_driver_vm"]["path"]).read_bytes()
+original_guest = (embedded / "openshell-sandbox.zst").read_bytes()
+assert driver.count(original_guest) == 1
+driver = driver.replace(original_guest, compressed)
+provenance = json.loads((pack / entries["openshell_driver_vm_provenance"]["path"]).read_bytes())
+item = next(item for item in provenance["embedded_runtime"]["artifacts"]
+            if item["name"] == "openshell-sandbox.zst")
+item.update(compressed_bytes=len(compressed), compressed_sha256=hashlib.sha256(compressed).hexdigest(),
+            expanded_bytes=len(guest), expanded_sha256=hashlib.sha256(guest).hexdigest())
+provenance.update(driver_bytes=len(driver), driver_sha256=hashlib.sha256(driver).hexdigest())
+rewrite("openshell_driver_vm", driver)
+rewrite("openshell_driver_vm_provenance", json.dumps(provenance).encode())
+manifest_path.chmod(0o644)
+manifest_path.write_text(json.dumps(manifest))
+PY
+if "$linux_validator" --pack-dir "$foreign_guest" >"$staging/foreign-guest.log" 2>&1; then
+  fail 'Linux pack accepted a rehashed ARM64 sandbox in an AMD64 driver'
+fi
+grep -Fq 'embedded openshell-sandbox must be a Linux x86_64 ELF' "$staging/foreign-guest.log" ||
+  fail 'embedded guest mismatch was rejected for an unrelated reason'
+pass 'protected Linux validation checks the actual driver and embedded guest architecture'
+
+driver_only="$staging/linux-driver-only"
+"$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
+  --output "$driver_only" --pack-id fixture-linux-driver-only \
+  --target-os linux --target-arch x86_64 --openshell-source-revision "$source_commit" \
+  --oci-images "$staging/oci-images.json" \
+  --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true \
+  --artifact openshell_driver_vm_provenance "$staging/openshell-driver-vm-provenance.json" bin/provenance.json false >/dev/null
+python3 "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" "$driver_only" >/dev/null
+if "$linux_validator" --pack-dir "$driver_only" >"$staging/driver-only.log" 2>&1; then
+  fail 'protected Linux release accepted an OpenShell driver without the separate VM host'
+fi
+grep -Fq 'must contain one runner_vm_host artifact' "$staging/driver-only.log" ||
+  fail 'missing Linux VM host was rejected for an unrelated reason'
+pass 'protected Linux releases require the separate VM host while standalone driver checks still work'
+
+wrong_binding_pack="$staging/linux-binding-production"
+cp -R "$pack" "$wrong_binding_pack"
+linux_binding=bin/libkrun-runtime.json
+chmod u+w "$wrong_binding_pack/$linux_binding" "$wrong_binding_pack/manifest.json"
+jq '.scoped_sync_abi = true' "$pack/$linux_binding" >"$wrong_binding_pack/$linux_binding"
+jq --arg hash "$(sha256_file "$wrong_binding_pack/$linux_binding")" \
+  --argjson size "$(wc -c < "$wrong_binding_pack/$linux_binding")" '
+    (.artifacts[] | select(.name == "libkrun_runtime_binding")) |= (.size = $size | .sha256 = $hash)
+  ' "$pack/manifest.json" >"$wrong_binding_pack/manifest.json"
+if "$linux_validator" --pack-dir "$wrong_binding_pack" >"$staging/linux-binding.log" 2>&1; then
+  fail 'Linux pack accepted an invalid ABI type in a rehashed library binding'
+fi
+grep -Fq 'libkrun runtime binding differs' "$staging/linux-binding.log" ||
+  fail 'Linux binding was rejected for an unrelated reason'
+pass 'protected Linux validation checks the packaged VM host and scoped library binding'
+
 mac_pack="$staging/macos-production"
 python3 - "$staging" "$mac_pack" <<'PYTHON'
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 
@@ -324,6 +472,7 @@ manifest = json.loads((fixture / "current-manifest.json").read_text())
 manifest.update(pack_id="fixture-macos-aarch64", target_os="macos", target_arch="aarch64", artifacts=[])
 
 macho = bytes.fromhex("cffaedfe0c0000010000000002000000") + b"\0" * 16
+macho_library = macho[:12] + struct.pack("<I", 6) + macho[16:]
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -345,7 +494,12 @@ for item in provenance["embedded_runtime"]["artifacts"]:
     expanded = (embedded / original).read_bytes()
     if original in libraries:
         item["name"] = libraries[original] + ".zst"
-        expanded = macho + expanded
+        expanded = macho_library + original.encode()
+    elif original == "openshell-supervisor":
+        expanded = macho + expanded[120:]
+    else:
+        expanded = bytearray(expanded)
+        struct.pack_into("<H", expanded, 18, 183)
     compressed = subprocess.check_output(["zstd", "--quiet", "--stdout"], input=expanded)
     item.update(compressed_bytes=len(compressed), compressed_sha256=digest(compressed),
                 expanded_bytes=len(expanded), expanded_sha256=digest(expanded))
@@ -353,10 +507,10 @@ for item in provenance["embedded_runtime"]["artifacts"]:
 provenance.update(driver_sha256=digest(driver_payload), driver_bytes=len(driver_payload))
 write("openshell_driver_vm", driver_payload, True)
 write_json("openshell_driver_vm_provenance", provenance)
-host, libkrun = macho + b"host", macho + b"library"
+host, libkrun = macho + b"host", macho_library + b"library"
 write("runner_vm_host", host, True)
 write("libkrun", libkrun)
-write("libkrunfw", macho + b"firmware")
+write("libkrunfw", macho_library + b"firmware")
 write_json("libkrun_runtime_binding", {
     "scoped_sync_abi": 1,
     "stage_isolation_abi": 1,
@@ -408,6 +562,7 @@ python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" "$mac
 from pathlib import Path
 import plistlib
 import runpy
+import struct
 import subprocess
 import sys
 from unittest.mock import patch
@@ -415,11 +570,13 @@ from unittest.mock import patch
 script, pack = sys.argv[1:]
 verifier = runpy.run_path(script)
 macho = verifier['ARM64_MACHO'] + bytes.fromhex('0000000002000000') + b'\0' * 16
+macho_library = macho[:12] + struct.pack('<I', 6) + macho[16:]
 libraries = {
-    macho + b'library': 'libkrun',
-    macho + b'firmware': 'libkrunfw',
-    macho + b'libkrun fixture\n': 'embedded libkrun.dylib',
-    macho + b'libkrunfw fixture\n': 'embedded libkrunfw.5.dylib',
+    macho_library + b'library': 'libkrun',
+    macho_library + b'firmware': 'libkrunfw',
+    macho_library + b'libkrun.so': 'embedded libkrun.dylib',
+    macho_library + b'libkrunfw.so.5': 'embedded libkrunfw.5.dylib',
+    macho + b'0.1.0+g111111111 --parent-liveness-stdin': 'embedded openshell-supervisor',
 }
 
 for denied in (None, *libraries):
@@ -443,9 +600,9 @@ for denied in (None, *libraries):
             assert denied is not None
             assert str(error) == f'error: {libraries[denied]} must have a valid Tlaloc Developer ID signature'
         else:
-            assert denied is None and len(checked) == 6 and libraries.keys() <= set(checked)
+            assert denied is None and len(checked) == 7 and libraries.keys() <= set(checked)
 PY
-pass 'native release requires the approved signature on all standalone and embedded VM libraries'
+pass 'native release verifies signatures on standalone components and the embedded supervisor and libraries'
 
 cp "$mac_pack/manifest.json" "$staging/mac-manifest.json"
 darwin_binding=libkrun_runtime_binding
@@ -605,11 +762,13 @@ pass 'Pages staging preserves prior signed packs beside the current release'
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
 awk '
   /runner-lock-proof.sh verify/ && !signing { runner_lock = NR }
+  /verify-linux-rootfs/ && /--runner-lock "\$runner_lock"/ { linux_disks = NR }
   /verify-runtime-image-provenance.sh/ { provenance = NR }
   /verify-runner-images.py verify-pack[[:space:]]/ { contents = NR }
   /name: Revalidate, sign, and stage/ { signing = NR }
-  END { exit !(runner_lock > 0 && provenance > runner_lock && contents > provenance && signing > contents) }
-' "$workflow" || fail 'protected signing must verify provenance and packaged runner bytes'
+  END { exit !(runner_lock > 0 && linux_disks > runner_lock && provenance > linux_disks &&
+               contents > provenance && signing > contents) }
+' "$workflow" || fail 'protected signing must verify provenance, Linux guest disks and packaged runner bytes'
 mkdir -m 0700 "$staging/provenance-bin" "$staging/provenance-fixture"
 cat >"$staging/provenance-bin/gh" <<'EOF'
 #!/usr/bin/env bash

@@ -55,7 +55,7 @@ if [[ $github_release == true ]]; then
 fi
 [[ $(jq '[.artifacts[] | select(.name == "openshell_driver_vm" and .executable == true)] | length' "$manifest") -eq 1 ]] ||
   die 'production runtime pack must contain one executable openshell_driver_vm artifact'
-provenance=$(python3 "$SCRIPT_DIR/verify-openshell-driver-provenance.py" "$pack_dir")
+provenance=$(python3 "$SCRIPT_DIR/verify-openshell-driver-provenance.py" "$pack_dir" --require-mode-a)
 control_lock="$REPOSITORY_ROOT/locks/openshell.json"
 source_revision=$(jq -er '.source_commit' <<<"$provenance")
 jq -e --arg revision "$source_revision" '.source_revision == $revision' "$control_lock" >/dev/null ||

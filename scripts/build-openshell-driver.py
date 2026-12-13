@@ -9,25 +9,18 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
-import struct
 import subprocess
 import tempfile
 
 
 SCRIPTS = Path(__file__).resolve().parent
 BUNDLE_SCRIPT = 'tasks/scripts/vm/build-supervisor-bundle.sh'
-LINUX_MACHINES = {'x86_64': 62, 'aarch64': 183}
 DARWIN_LIBRARIES = ('libkrun.dylib', 'libkrunfw.5.dylib')
 LINUX_LIBRARIES = ('libkrun.so', 'libkrunfw.so.5')
 DRIVER = 'openshell-driver-vm'
 SUPERVISOR = 'openshell-supervisor'
 SANDBOX = 'openshell-sandbox'
 VM_INIT = 'openshell-vm-init'
-PT_LOAD = 1
-PT_DYNAMIC = 2
-PT_INTERP = 3
-DT_NULL = 0
-DT_NEEDED = 1
 
 
 def clean_checkout(source, revision):
@@ -35,48 +28,6 @@ def clean_checkout(source, revision):
     changes = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=all'], cwd=source)
     if head != revision or changes:
         raise ValueError('OpenShell build checkout must stay clean at the locked source revision')
-
-
-def check_linux_elf(binary, name, architecture, *, shared=False, static=False):
-    label = f'{name} must be a Linux {architecture} ELF'
-    if len(binary) < 64 or binary[:7] != b'\x7fELF\x02\x01\x01':
-        raise ValueError(label)
-    kind, machine = struct.unpack_from('<HH', binary, 16)
-    offset, entry_size, count = struct.unpack_from('<Q14xHH', binary, 32)
-    allowed_kinds = (3,) if shared else (2, 3)
-    if kind not in allowed_kinds or machine != LINUX_MACHINES[architecture]:
-        raise ValueError(label)
-    if offset < 64 or entry_size != 56 or not count:
-        raise ValueError(f'{name} has invalid ELF program headers')
-    if offset + entry_size * count > len(binary):
-        raise ValueError(f'{name} has a truncated ELF program table')
-    segments = [
-        struct.unpack_from('<I4xQ16xQ', binary, offset + entry_size * index)
-        for index in range(count)
-    ]
-    segment_types = {segment for segment, _, _ in segments}
-    if PT_LOAD not in segment_types:
-        raise ValueError(f'{name} has no loadable ELF segments')
-    if shared and PT_INTERP in segment_types:
-        raise ValueError(f'{name} must be a shared object without an interpreter')
-    if not static:
-        return
-    if PT_INTERP in segment_types:
-        raise ValueError(f'{name} must be statically linked')
-    for segment, start, size in segments:
-        if segment != PT_DYNAMIC:
-            continue
-        end = start + size
-        if not size or size % 16 or end > len(binary):
-            raise ValueError(f'{name} has an invalid ELF dynamic table')
-        for entry in range(start, end, 16):
-            tag = struct.unpack_from('<q', binary, entry)[0]
-            if tag == DT_NULL:
-                break
-            if tag == DT_NEEDED:
-                raise ValueError(f'{name} must be statically linked')
-        else:
-            raise ValueError(f'{name} has an unterminated ELF dynamic table')
 
 
 def sign(path, identity, entitlements=None):
@@ -92,6 +43,7 @@ def compress(source, destination):
 
 def build(args, architecture, host_target, identity, output, stage):
     policy = runpy.run_path(str(SCRIPTS / 'verify-openshell-driver-provenance.py'))
+    check_linux_elf = policy['check_linux_elf']
     revision = json.loads((SCRIPTS.parent / 'locks/openshell.json').read_text())['source_revision']
     if not isinstance(revision, str) or not policy['SOURCE_COMMIT'].fullmatch(revision):
         raise ValueError('OpenShell lock must contain a full source revision')
@@ -117,7 +69,7 @@ def build(args, architecture, host_target, identity, output, stage):
         library = stage / name
         shutil.copyfile(args.libraries / name, library)
         if darwin:
-            policy['verify_darwin_signature'](library.read_bytes(), name)
+            policy['verify_darwin_signature'](library.read_bytes(), name, shared=True)
         else:
             check_linux_elf(library.read_bytes(), name, architecture, shared=True)
         inputs[name] = library
@@ -221,7 +173,7 @@ def main(*, macos_only=False):
         identity = os.environ.get('MITOSU_MACOS_APPLICATION_IDENTITY')
         if not identity:
             parser.error('set MITOSU_MACOS_APPLICATION_IDENTITY to the Tlaloc Developer ID Application identity')
-    elif not macos_only and system == 'Linux' and machine in LINUX_MACHINES:
+    elif not macos_only and system == 'Linux' and machine in ('x86_64', 'aarch64'):
         architecture = machine
         host_target = f'{machine}-unknown-linux-gnu'
     else:

@@ -198,7 +198,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ inputs.source_sha }}"
           sudo apt-get update
-          packages=(acl ca-certificates curl jq python3-jsonschema zstd)
+          packages=(acl ca-certificates curl e2fsprogs jq python3-jsonschema zstd)
           if ! command -v docker >/dev/null 2>&1; then
             packages+=(docker.io)
           fi
@@ -287,8 +287,9 @@ jobs:
           [[ "$approved_manifest" =~ ^[a-f0-9]{128}$ ]]
           printf 'manifest_sha512=%s\n' "$approved_manifest" >> "$GITHUB_OUTPUT"
 
-      - name: Verify OCI image provenance and workload platforms
+      - name: Verify OCI image provenance, workload platforms, and Linux guest disks
         env:
+          TARGET_OS: ${{ inputs.target_os }}
           RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
           RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
           APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
@@ -297,6 +298,9 @@ jobs:
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
           runner_lock="$MITOSU_BUILD_ROOT/release-input/verified-runner.json"
           (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
+          if [[ "$TARGET_OS" == linux ]]; then
+            python3 ./scripts/verify-runner-images.py verify-linux-rootfs "$pack" --runner-lock "$runner_lock"
+          fi
           printf '%s' "$GH_TOKEN" | docker login ghcr.io \
             --username "$GITHUB_ACTOR" --password-stdin >/dev/null
           cleanup_registry() {
