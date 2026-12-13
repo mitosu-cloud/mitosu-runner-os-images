@@ -117,6 +117,11 @@ def expand_artifact(pack, item, maximum_size):
         hashlib.sha256(data).hexdigest() == item["sha256"],
         f"expanded SHA-256 mismatch: {item['name']}",
     )
+    if "sha512" in item:
+        require(
+            hashlib.sha512(data).hexdigest() == item["sha512"],
+            f"expanded SHA-512 mismatch: {item['name']}",
+        )
     return data
 
 

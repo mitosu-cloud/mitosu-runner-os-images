@@ -283,7 +283,7 @@ sandbox_image="ghcr.io/nvidia/openshell/sandbox@sha256:$(printf 'b%.0s' {1..64})
   --openshell-source-revision 1111111111111111111111111111111111111111 \
   --openshell-supervisor-image "$supervisor_image" \
   --openshell-sandbox-runtime-image "$sandbox_image" >/dev/null
-[[ $(jq -r '.schema_version' "$openshell_pack/manifest.json") == 2 ]] ||
+[[ $(jq -r '.schema_version' "$openshell_pack/manifest.json") == 4 ]] ||
   fail 'OpenShell runtime pack did not bump the schema version'
 [[ $(jq -r '.oci_images[] | select(.name == "openshell_supervisor_image") | .reference' \
   "$openshell_pack/manifest.json") == "$supervisor_image" ]] ||
@@ -291,4 +291,4 @@ sandbox_image="ghcr.io/nvidia/openshell/sandbox@sha256:$(printf 'b%.0s' {1..64})
 [[ $(jq -r '.oci_images[] | select(.name == "openshell_sandbox_runtime_image") | .reference' \
   "$openshell_pack/manifest.json") == "$sandbox_image" ]] ||
   fail 'OpenShell sandbox runtime image was not pinned'
-pass 'schema version 2 pins the OpenShell supervisor and sandbox runtime images'
+pass 'schema version 4 pins the OpenShell supervisor and sandbox runtime images'

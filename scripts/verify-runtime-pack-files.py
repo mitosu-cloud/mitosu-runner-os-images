@@ -69,17 +69,23 @@ def paths_valid(paths):
             fail("artifact path is a prefix of another path")
 
 
-def hash_stream(stream, expected_size):
-    digest = hashlib.sha256()
+def verify_stream(stream, artifact, label):
+    sha256 = hashlib.sha256()
+    sha512 = hashlib.sha512() if "sha512" in artifact else None
     size = 0
     while chunk := stream.read(128 * 1024):
         size += len(chunk)
-        if size > expected_size:
-            fail("artifact exceeds declared size")
-        digest.update(chunk)
-    if size != expected_size:
-        fail("artifact size mismatch")
-    return digest.hexdigest()
+        if size > artifact["size"]:
+            fail(f"{label} exceeds declared size")
+        sha256.update(chunk)
+        if sha512 is not None:
+            sha512.update(chunk)
+    if size != artifact["size"]:
+        fail(f"{label} size mismatch")
+    if sha256.hexdigest() != artifact["sha256"]:
+        fail(f"{label} SHA-256 mismatch")
+    if sha512 is not None and sha512.hexdigest() != artifact["sha512"]:
+        fail(f"{label} SHA-512 mismatch")
 
 
 def main():
@@ -117,7 +123,7 @@ def main():
             fail("duplicate attested image and guest target")
         identities.add(identity)
 
-    if manifest["schema_version"] == 3 and len(image_names & control_images) == 1:
+    if manifest["schema_version"] >= 3 and len(image_names & control_images) == 1:
         fail("OpenShell runtime images must be supplied together")
 
     expected = {"manifest.json"}
@@ -141,8 +147,7 @@ def main():
         if bool(source.stat().st_mode & 0o111) != executable:
             fail(f"artifact executable mode mismatch: {relative}")
         with source.open("rb") as stream:
-            if hash_stream(stream, download["size"]) != download["sha256"]:
-                fail(f"artifact SHA-256 mismatch: {relative}")
+            verify_stream(stream, download, f"artifact {relative}")
         if "transport" in item:
             listing = subprocess.run(["zstd", "--list", "--quiet", str(source)], capture_output=True, text=True, check=True)
             rows = listing.stdout.splitlines()
@@ -150,11 +155,9 @@ def main():
                 fail("compressed artifact must contain exactly one zstd frame without skippable frames")
             with subprocess.Popen(["zstd", "--decompress", "--stdout", "--quiet", "--memory=64MB", str(source)], stdout=subprocess.PIPE) as process:
                 try:
-                    actual_hash = hash_stream(process.stdout, item["size"])
+                    verify_stream(process.stdout, item, f"expanded artifact {item['path']}")
                     if process.wait() != 0:
                         fail("compressed artifact decoding failed")
-                    if actual_hash != item["sha256"]:
-                        fail("compressed artifact expanded SHA-256 mismatch")
                 finally:
                     if process.poll() is None:
                         process.kill()

@@ -261,7 +261,8 @@ and expanded artifact identities, attests the files through GitHub OIDC, verifie
 uploaded draft bytes, publishes immutable GitHub Release assets, and rechecks
 anonymous public downloads with a bounded GitHub-only HTTPS redirect policy.
 Use `--compression zstd` with `scripts/assemble-runtime-pack.sh` for this path;
-source payloads are flat `.zst` files and the manifest uses schema 3. Existing
+source payloads are flat `.zst` files. Schema 4 records SHA-256 and SHA-512 for
+each compressed payload and its expanded artifact. Existing
 Pages downloads remain available without being republished by the new workflow.
 See the
 [release policy](docs/release.md) for environment setup, publication gates,

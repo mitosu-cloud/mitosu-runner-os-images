@@ -344,8 +344,8 @@ jq --arg digest "sha256:$(digest e)" '.index_digest = $digest' "$gate_lock" >"$s
 cp "$staging/test-lock.json" "$gate_lock"
 pass 'production requires the exact dual-architecture qualified runner digest'
 "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >/dev/null
-[[ $(jq -r '.schema_version' "$pack/manifest.json") == 2 ]] ||
-  fail 'production assembler did not select schema version 2'
+[[ $(jq -r '.schema_version' "$pack/manifest.json") == 4 ]] ||
+  fail 'production assembler did not select schema version 4'
 [[ $(jq '[.oci_images[] | select(.attestation != null)] | length' "$pack/manifest.json") == 2 ]] ||
   fail 'production assembler did not retain both workload attestations'
 pass 'production pack assembly validates OpenShell and attested Node/Python inputs'
@@ -362,6 +362,19 @@ if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" -
   fail 'GitHub Release validator accepted uncompressed source paths'
 fi
 pass 'production GitHub packs require compressed flat assets and preserve workload attestations'
+
+legacy_pack="$staging/legacy-production"
+cp -R "$compressed_pack" "$legacy_pack"
+chmod u+w "$legacy_pack/manifest.json"
+jq '.schema_version = 3 | .artifacts[] |= del(.sha512, .transport.sha512)' \
+  "$compressed_pack/manifest.json" >"$legacy_pack/manifest.json"
+if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$legacy_pack" --github-release \
+    >"$staging/legacy.log" 2>&1; then
+  fail 'production validator accepted a SHA-256-only runtime pack'
+fi
+grep -Fq 'must use schema version 4' "$staging/legacy.log" ||
+  fail 'older pack was rejected for an unrelated reason'
+pass 'protected production release requires SHA-512 artifact commitments'
 
 linux_validator="$qualified/scripts/validate-production-runtime-pack.sh"
 relabelled_pack="$staging/relabelled-production"
@@ -396,7 +409,8 @@ def rewrite(name, data):
     destination.chmod(0o755 if item["executable"] else 0o644)
     destination.write_bytes(data)
     destination.chmod(0o555 if item["executable"] else 0o444)
-    item.update(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    item.update(size=len(data), sha256=hashlib.sha256(data).hexdigest(),
+                sha512=hashlib.sha512(data).hexdigest())
 
 embedded = staging / "embedded-runtime"
 guest = bytearray((embedded / "openshell-sandbox").read_bytes())
@@ -444,9 +458,11 @@ cp -R "$pack" "$wrong_binding_pack"
 linux_binding=bin/libkrun-runtime.json
 chmod u+w "$wrong_binding_pack/$linux_binding" "$wrong_binding_pack/manifest.json"
 jq '.scoped_sync_abi = true' "$pack/$linux_binding" >"$wrong_binding_pack/$linux_binding"
-jq --arg hash "$(sha256_file "$wrong_binding_pack/$linux_binding")" \
+binding_digests=$(runtime_artifact_digests "$wrong_binding_pack/$linux_binding")
+IFS=$'\t' read -r binding_sha256 binding_sha512 <<<"$binding_digests"
+jq --arg sha256 "$binding_sha256" --arg sha512 "$binding_sha512" \
   --argjson size "$(wc -c < "$wrong_binding_pack/$linux_binding")" '
-    (.artifacts[] | select(.name == "libkrun_runtime_binding")) |= (.size = $size | .sha256 = $hash)
+    (.artifacts[] | select(.name == "libkrun_runtime_binding")) |= (.size = $size | .sha256 = $sha256 | .sha512 = $sha512)
   ' "$pack/manifest.json" >"$wrong_binding_pack/manifest.json"
 if "$linux_validator" --pack-dir "$wrong_binding_pack" >"$staging/linux-binding.log" 2>&1; then
   fail 'Linux pack accepted an invalid ABI type in a rehashed library binding'
@@ -481,7 +497,8 @@ def write(name, data, executable=False):
     path.write_bytes(data)
     path.chmod(0o555 if executable else 0o444)
     manifest["artifacts"].append({
-        "name": name, "path": name, "size": len(data), "sha256": digest(data), "executable": executable,
+        "name": name, "path": name, "size": len(data), "sha256": digest(data),
+        "sha512": hashlib.sha512(data).hexdigest(), "executable": executable,
     })
 
 def write_json(name, value):
@@ -609,9 +626,11 @@ darwin_binding=libkrun_runtime_binding
 cp "$mac_pack/$darwin_binding" "$staging/darwin-binding.json"
 chmod u+w "$mac_pack/$darwin_binding"
 jq '.worker_sha256 = ("f" * 64)' "$staging/darwin-binding.json" >"$mac_pack/$darwin_binding"
-jq --arg name "$darwin_binding" --arg digest "$(sha256_file "$mac_pack/$darwin_binding")" \
+binding_digests=$(runtime_artifact_digests "$mac_pack/$darwin_binding")
+IFS=$'\t' read -r binding_sha256 binding_sha512 <<<"$binding_digests"
+jq --arg name "$darwin_binding" --arg sha256 "$binding_sha256" --arg sha512 "$binding_sha512" \
   --argjson size "$(wc -c <"$mac_pack/$darwin_binding")" '
-    (.artifacts[] | select(.name == $name)) |= (.sha256 = $digest | .size = $size)
+    (.artifacts[] | select(.name == $name)) |= (.sha256 = $sha256 | .sha512 = $sha512 | .size = $size)
   ' "$staging/mac-manifest.json" > "$mac_pack/manifest.json"
 if "$mac_validator" --pack-dir "$mac_pack" --target-os macos >"$staging/mac-binding.log" 2>&1; then
   fail 'macOS pack accepted a binding for different VM worker bytes'

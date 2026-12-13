@@ -23,9 +23,9 @@ usage: generate-runtime-pack.sh \
   [--target-os macos] \
   [--target-arch aarch64]
 
-Schema version 1 is the historical pack. Passing both OpenShell image
-references emits schema version 2, which requires those digest-pinned
-entries. The VM driver binary is not packed until it is built.
+Schema version 4 records SHA-256 and SHA-512 for every artifact.
+When including OpenShell runtime images, supply both digest-pinned references.
+This generator packages the kernel, runner, and optional image set.
 
 The output directory must not exist and must be beneath MITOSU_BUILD_ROOT.
 EOF
@@ -117,6 +117,7 @@ while (($# > 0)); do
 done
 
 require_command jq
+require_command python3
 require_command jsonschema
 
 [[ -n $output ]] || die '--output is required'
@@ -176,19 +177,21 @@ add_artifact() {
   local executable=$3
   local absolute_path="$output/$relative_path"
   local size
-  local digest
+  local digests sha256 sha512
 
   size=$(wc -c <"$absolute_path")
   size=${size//[[:space:]]/}
-  digest=$(sha256_file "$absolute_path")
+  digests=$(runtime_artifact_digests "$absolute_path")
+  IFS=$'\t' read -r sha256 sha512 <<<"$digests"
   artifacts=$(jq -cn \
     --argjson current "$artifacts" \
     --arg name "$name" \
     --arg path "$relative_path" \
     --argjson size "$size" \
-    --arg sha256 "$digest" \
+    --arg sha256 "$sha256" \
+    --arg sha512 "$sha512" \
     --argjson executable "$executable" \
-    '$current + [{name: $name, path: $path, size: $size, sha256: $sha256, executable: $executable}]')
+    '$current + [{name: $name, path: $path, size: $size, sha256: $sha256, sha512: $sha512, executable: $executable}]')
 }
 
 add_artifact kernel kernel/vmlinux false
@@ -205,10 +208,8 @@ if [[ -n $openshell_supervisor || -n $openshell_sandbox ]]; then
   [[ $openshell_sandbox =~ .+@sha256:[a-f0-9]{64}$ ]] ||
     die 'OpenShell sandbox runtime image must be repository@sha256:<64 hex>'
   [[ $openshell_revision =~ ^[a-f0-9]{40}$ ]] || die 'control images require a full OpenShell source revision'
-  schema_version=2
 else
   [[ -z $openshell_revision ]] || die 'OpenShell source revision requires control images'
-  schema_version=1
 fi
 
 manifest_staging="$output/.manifest.json.tmp"
@@ -217,14 +218,13 @@ jq -S -n \
   --arg pack_id "$pack_id" \
   --arg target_os "$target_os" \
   --arg target_arch "$target_arch" \
-  --argjson schema_version "$schema_version" \
   --argjson artifacts "$artifacts" \
   --arg initfs "$initfs" \
   --arg tool_image "$tool_image" \
   --arg openshell_supervisor "$openshell_supervisor" \
   --arg openshell_sandbox "$openshell_sandbox" \
   '{
-    schema_version: $schema_version,
+    schema_version: 4,
     pack_id: $pack_id,
     target_os: $target_os,
     target_arch: $target_arch,
@@ -234,7 +234,7 @@ jq -S -n \
         {name: "initfs", reference: $initfs},
         {name: "tool_image", reference: $tool_image}
       ] + (
-        if $schema_version == 2 then
+        if $openshell_supervisor != "" then
           [
             {name: "openshell_supervisor_image", reference: $openshell_supervisor},
             {name: "openshell_sandbox_runtime_image", reference: $openshell_sandbox}

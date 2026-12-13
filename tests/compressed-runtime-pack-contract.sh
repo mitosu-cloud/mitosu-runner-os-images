@@ -23,11 +23,12 @@ pack="$staging/pack"
   --artifact runner_vm_host "$staging/host" bin/mitosu-libkrun-host true \
   --artifact runner_rootfs "$staging/rootfs" images/root.ext4 false >/dev/null
 [[ ! -e $pack/images/root.ext4 && -f $pack/runner_rootfs.zst ]] || die 'source pack retained an expanded disk'
-[[ $(jq -r .schema_version "$pack/manifest.json") == 3 ]] || die 'compressed pack is not schema 3'
+[[ $(jq -r .schema_version "$pack/manifest.json") == 4 ]] || die 'compressed pack is not schema 4'
 "$REPOSITORY_ROOT/scripts/verify-runtime-pack-candidate.sh" --pack-dir "$pack" >/dev/null
 printf 'ok - compressed source inventory verifies expanded bytes and executable intent\n'
 
-for variant in corrupt truncated concatenated oversized expanded-hash transport-path old-schema; do
+for variant in corrupt truncated concatenated oversized expanded-hash expanded-sha512 transport-sha512 \
+    missing-expanded-sha512 missing-transport-sha512 transport-path old-schema; do
   copy="$staging/$variant"
   cp -a -- "$pack" "$copy"
   python3 - "$copy" "$variant" <<'PY'
@@ -45,9 +46,15 @@ if variant in ('corrupt', 'truncated', 'concatenated'):
     else: data += data
     payload.chmod(0o600); payload.write_bytes(data); payload.chmod(0o444)
     # Authenticate the bad transport so validation must actually decode it.
-    item['transport']['size'] = len(data); item['transport']['sha256'] = hashlib.sha256(data).hexdigest()
+    item['transport']['size'] = len(data)
+    item['transport']['sha256'] = hashlib.sha256(data).hexdigest()
+    item['transport']['sha512'] = hashlib.sha512(data).hexdigest()
 elif variant == 'oversized': item['size'] -= 1
 elif variant == 'expanded-hash': item['sha256'] = '0' * 64
+elif variant == 'expanded-sha512': item['sha512'] = '0' * 128
+elif variant == 'transport-sha512': item['transport']['sha512'] = '0' * 128
+elif variant == 'missing-expanded-sha512': del item['sha512']
+elif variant == 'missing-transport-sha512': del item['transport']['sha512']
 elif variant == 'transport-path': item['transport']['path'] = 'manifest.json'
 else: manifest['schema_version'] = 1
 path = root / 'manifest.json'; path.chmod(0o600); path.write_text(json.dumps(manifest)); path.chmod(0o444)
@@ -56,6 +63,12 @@ PY
       >"$staging/$variant.stdout" 2>"$staging/$variant.stderr"; then
     die "compressed verifier accepted $variant"
   fi
+  case "$variant" in
+    expanded-sha512|transport-sha512)
+      [[ $(<"$staging/$variant.stderr") == *'SHA-512 mismatch'* ]] ||
+        die "compressed verifier rejected $variant for a different reason"
+      ;;
+  esac
   printf 'ok - compressed verifier rejects %s\n' "$variant"
 done
 

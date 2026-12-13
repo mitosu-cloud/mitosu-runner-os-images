@@ -45,13 +45,13 @@ case "$target_os" in linux|macos) ;; *) die 'unsupported production target OS' ;
 [[ $(jq -er '.target_os' "$manifest") == "$target_os" ]] ||
   die 'candidate platform differs from the requested release target'
 
-[[ $(jq -er '.schema_version' "$manifest") =~ ^[23]$ ]] ||
-  die 'production OpenShell runtime packs must use schema version 2 or 3'
+[[ $(jq -er '.schema_version' "$manifest") == 4 ]] ||
+  die 'production OpenShell runtime packs must use schema version 4'
 if [[ $github_release == true ]]; then
-  jq -e '.schema_version == 3 and all(.artifacts[];
+  jq -e 'all(.artifacts[];
     .transport.compression == "zstd" and (.transport.path | contains("/") | not)
     and .transport.size < 2147483648)' "$manifest" >/dev/null ||
-    die 'GitHub Release packs require schema 3, flat zstd transport paths, and assets under 2 GiB'
+    die 'GitHub Release packs require flat zstd transport paths and assets under 2 GiB'
 fi
 [[ $(jq '[.artifacts[] | select(.name == "openshell_driver_vm" and .executable == true)] | length' "$manifest") -eq 1 ]] ||
   die 'production runtime pack must contain one executable openshell_driver_vm artifact'

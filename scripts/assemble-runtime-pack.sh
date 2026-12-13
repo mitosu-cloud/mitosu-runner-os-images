@@ -22,9 +22,9 @@ usage: assemble-runtime-pack.sh \
 
 Creates an unsigned runtime pack from exact local artifact bytes and a JSON
 array of digest-pinned OCI image entries. EXECUTABLE must be true or false.
-Schema version 2 is selected when both required OpenShell runtime images are
-present; supplying only one is rejected. --compression zstd selects schema 3
-and emits flat compressed source files with signed expanded-file identities.
+Schema version 4 records SHA-256 and SHA-512 for every artifact. OpenShell
+runtime images must be supplied together. --compression zstd emits flat
+compressed files with digests for both the compressed and expanded bytes.
 
 The output directory must not exist and must be beneath MITOSU_BUILD_ROOT.
 EOF
@@ -99,6 +99,7 @@ while (($# > 0)); do
 done
 
 require_command jq
+require_command python3
 require_command jsonschema
 
 [[ -n $output ]] || die '--output is required'
@@ -161,16 +162,13 @@ sandbox_count=$(jq '[.[] | select(.name == "openshell_sandbox_runtime_image")] |
   die 'OpenShell runtime image names must be unique'
 if [[ $supervisor_count -eq 1 && $sandbox_count -eq 1 ]]; then
   [[ $openshell_revision =~ ^[a-f0-9]{40}$ ]] || die 'control images require a full OpenShell source revision'
-  schema_version=2
 elif [[ $supervisor_count -eq 0 && $sandbox_count -eq 0 ]]; then
   [[ -z $openshell_revision ]] || die 'OpenShell source revision requires control images'
-  schema_version=1
 else
   die 'OpenShell supervisor and sandbox runtime images must be supplied together'
 fi
 if [[ $compression == zstd ]]; then
   require_command zstd
-  schema_version=3
 fi
 
 created_output=false
@@ -191,7 +189,8 @@ for index in "${!artifact_names[@]}"; do
   executable=${artifact_executables[$index]}
   size=$(wc -c <"$source_path")
   size=${size//[[:space:]]/}
-  digest=$(sha256_file "$source_path")
+  digests=$(runtime_artifact_digests "$source_path")
+  IFS=$'\t' read -r sha256 sha512 <<<"$digests"
   transport=null
   if [[ $compression == zstd ]]; then
     # Release assets use a flat namespace; expanded cache paths stay unchanged.
@@ -201,9 +200,11 @@ for index in "${!artifact_names[@]}"; do
     chmod 0444 -- "$destination"
     transport_size=$(wc -c <"$destination")
     transport_size=${transport_size//[[:space:]]/}
+    transport_digests=$(runtime_artifact_digests "$destination")
+    IFS=$'\t' read -r transport_sha256 transport_sha512 <<<"$transport_digests"
     transport=$(jq -cn --arg path "$transport_path" --argjson size "$transport_size" \
-      --arg sha256 "$(sha256_file "$destination")" \
-      '{compression: "zstd", path: $path, size: $size, sha256: $sha256}')
+      --arg sha256 "$transport_sha256" --arg sha512 "$transport_sha512" \
+      '{compression: "zstd", path: $path, size: $size, sha256: $sha256, sha512: $sha512}')
   else
     destination="$output/$relative_path"
     install -d -m 0700 -- "$(dirname -- "$destination")"
@@ -218,10 +219,11 @@ for index in "${!artifact_names[@]}"; do
     --arg name "$name" \
     --arg path "$relative_path" \
     --argjson size "$size" \
-    --arg sha256 "$digest" \
+    --arg sha256 "$sha256" \
+    --arg sha512 "$sha512" \
     --argjson executable "$executable" \
     --argjson transport "$transport" \
-    '$current + [{name: $name, path: $path, size: $size, sha256: $sha256, executable: $executable}
+    '$current + [{name: $name, path: $path, size: $size, sha256: $sha256, sha512: $sha512, executable: $executable}
       + (if $transport == null then {} else {transport: $transport} end)]')
 done
 
@@ -231,11 +233,10 @@ jq -S -n \
   --arg pack_id "$pack_id" \
   --arg target_os "$target_os" \
   --arg target_arch "$target_arch" \
-  --argjson schema_version "$schema_version" \
   --argjson artifacts "$artifacts" \
   --slurpfile oci_images "$oci_images_file" \
   '{
-    schema_version: $schema_version,
+    schema_version: 4,
     pack_id: $pack_id,
     target_os: $target_os,
     target_arch: $target_arch,

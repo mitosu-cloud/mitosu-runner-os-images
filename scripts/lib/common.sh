@@ -34,6 +34,21 @@ sha256_file() {
   die 'sha256sum or shasum is required'
 }
 
+runtime_artifact_digests() {
+  python3 - "$1" <<'PYTHON'
+import hashlib
+import sys
+
+sha256 = hashlib.sha256()
+sha512 = hashlib.sha512()
+with open(sys.argv[1], "rb") as stream:
+    while block := stream.read(1024 * 1024):
+        sha256.update(block)
+        sha512.update(block)
+print(sha256.hexdigest(), sha512.hexdigest(), sep="\t")
+PYTHON
+}
+
 canonical_path() {
   require_command python3
   python3 - "$1" <<'PYTHON'

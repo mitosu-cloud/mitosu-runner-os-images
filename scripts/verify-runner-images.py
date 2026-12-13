@@ -294,14 +294,17 @@ def artifact_path(directory, relative):
     return directory
 
 
-def hash_stream(stream, size, *, sparse=None, keep_bytes=False):
+def hash_stream(stream, size, *, sparse=None, keep_bytes=False, expected_sha512=None):
     digest = hashlib.sha256()
+    sha512 = hashlib.sha512() if expected_sha512 is not None else None
     read = 0
     content = bytearray()
     while block := stream.read(min(1024 * 1024, size - read + 1)):
         read += len(block)
         require(read <= size, "rootfs or guest file exceeds its declared size")
         digest.update(block)
+        if sha512 is not None:
+            sha512.update(block)
         if keep_bytes:
             content.extend(block)
         if sparse is not None:
@@ -310,6 +313,8 @@ def hash_stream(stream, size, *, sparse=None, keep_bytes=False):
             else:
                 sparse.seek(len(block), os.SEEK_CUR)
     require(read == size, "rootfs or guest file does not match its declared size")
+    if sha512 is not None:
+        require(sha512.hexdigest() == expected_sha512, "guest artifact SHA-512 mismatch")
     if sparse is not None:
         sparse.truncate(size)
     return digest.hexdigest(), content
@@ -324,7 +329,7 @@ def verified_artifact(directory, artifact, max_size, max_transport_size=GITHUB_A
     if transport is None:
         source = artifact_path(directory, artifact["path"])
         with source.open("rb") as stream:
-            actual, _ = hash_stream(stream, size)
+            actual, _ = hash_stream(stream, size, expected_sha512=artifact.get("sha512"))
         require(actual == artifact["sha256"], "guest artifact SHA-256 mismatch")
         yield source
         return
@@ -334,7 +339,7 @@ def verified_artifact(directory, artifact, max_size, max_transport_size=GITHUB_A
             and 0 < compressed_size <= max_transport_size, "invalid guest artifact transport")
     source = artifact_path(directory, transport["path"])
     with source.open("rb") as stream:
-        compressed_hash, _ = hash_stream(stream, compressed_size)
+        compressed_hash, _ = hash_stream(stream, compressed_size, expected_sha512=transport.get("sha512"))
     require(compressed_hash == transport["sha256"], "compressed guest artifact SHA-256 mismatch")
     frames = subprocess.run(["zstd", "--list", "--quiet", source],
                             capture_output=True, text=True, check=True, timeout=60).stdout.splitlines()
@@ -346,7 +351,9 @@ def verified_artifact(directory, artifact, max_size, max_transport_size=GITHUB_A
                 ["zstd", "--decompress", "--stdout", "--quiet", "--memory=64MB", source],
                 stdout=subprocess.PIPE) as process:
             try:
-                actual, _ = hash_stream(process.stdout, size, sparse=disk)
+                actual, _ = hash_stream(
+                    process.stdout, size, sparse=disk, expected_sha512=artifact.get("sha512"),
+                )
                 require(process.wait(timeout=60) == 0, "guest artifact transport decompression failed")
             finally:
                 if process.poll() is None:

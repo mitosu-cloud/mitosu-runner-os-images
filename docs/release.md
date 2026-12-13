@@ -43,8 +43,9 @@ The runtime-pack scripts implement the byte-level contract consumed by
   `mitosu-runtime-pack-manifest-v1`, a zero byte, and the exact manifest bytes.
 - `manifest.sig` is the lowercase-hex Ed25519 signature over the exact
   `manifest.json` bytes, without prehashing or JSON reformatting;
-- every bundled artifact has a measured size, SHA-256, portable path, and
-  executable bit;
+- schema 4 records the measured size, SHA-256, SHA-512, portable path, and
+  executable bit for every bundled artifact. The compressed transport records
+  its own size and both digests.
 - every OCI input uses `repository@sha256:<digest>`;
 - ACP workload image attestations match the agent's schema and are covered by
   the runtime-pack signature; and
@@ -266,7 +267,7 @@ After staging succeeds, dispatch `.github/workflows/runtime-pack-release.yml`
 with the exact source SHA, `runtime-pack-<pack_id>` release tag, successful
 candidate staging run ID, candidate SHA-256, and the explicit GitHub Release
 download directory URL for that tag.
-The protected workflow requires schema 3, compressed flat source paths and
+The protected workflow requires schema 4, flat compressed source paths, and
 individual payloads below 2 GiB. A read-only job validates the reviewed source,
 input URL/identity contract and repository tests first. After environment
 approval, the protected job validates candidate bytes and OCI provenance before
