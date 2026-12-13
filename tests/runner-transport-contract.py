@@ -282,11 +282,13 @@ class LocalWorkload(unittest.TestCase):
     def verify(self):
         labels = json.dumps({"dev.mitosu.image.id": self.image_id, "dev.mitosu.runner.digest": self.source})
         files = [("marker-hash", json.dumps(self.marker).encode()), (self.binary_hash, b"")]
-        with patch.object(images, "docker", return_value=labels), \
+        with patch.object(images, "docker", return_value=labels) as docker, \
                 patch.object(images, "stopped_container", return_value=contextlib.nullcontext("container")) as stopped, \
                 patch.object(images, "read_file", side_effect=files):
             images.verify_local_amd64(self.reference, self.workload, self.lock)
             stopped.assert_called_once_with(self.reference, "amd64")
+            docker.assert_called_once_with("image", "inspect", "--platform", "linux/amd64",
+                                           "--format", "{{json .Config.Labels}}", self.reference)
 
     def test_locked_native_runner_is_accepted(self):
         self.verify()
@@ -683,13 +685,24 @@ class RunnerQualification(unittest.TestCase):
         ]
         for config in settings:
             with self.subTest(config=config):
+                image = {"Os": "linux", "Architecture": "amd64", "Config": config}
                 with patch.object(images, "docker", side_effect=[
-                    "container", "image", "linux/amd64", json.dumps(config), "",
+                    "container", "image", json.dumps(image), "",
                 ]) as docker:
                     with self.assertRaisesRegex(ValueError, "entrypoint"):
                         with images.stopped_container("workload", "amd64"):
                             self.fail("unexpected image configuration passed")
                     docker.assert_called_with("rm", "--volumes", "container")
+
+    def test_inspects_the_platform_selected_for_the_container(self):
+        image = {"Os": "linux", "Architecture": "arm64",
+                 "Config": {"Entrypoint": [images.RUNNER_PATH], "Cmd": None}}
+        with patch.object(images, "docker", side_effect=["container", "image", json.dumps(image), ""]) as docker:
+            with images.stopped_container("workload", "arm64") as container:
+                self.assertEqual(container, "container")
+            docker.assert_any_call("image", "inspect", "--platform", "linux/arm64",
+                                   "--format", "{{json .}}", "image")
+            docker.assert_called_with("rm", "--volumes", "container")
 
     def test_both_binaries_checked(self):
         profiles = dict.fromkeys(("linux/amd64", "linux/arm64"), images.PROFILE)

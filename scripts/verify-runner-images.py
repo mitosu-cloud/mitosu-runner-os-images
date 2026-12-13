@@ -46,10 +46,12 @@ def stopped_container(image, arch):
     cid = docker("create", "--pull=never", "--platform", platform, "--network", "none",
                  "--read-only", "--cap-drop", "ALL", "--entrypoint", RUNNER_PATH, image)
     try:
-        config = docker("inspect", "--type", "container", "--format", "{{.Image}}", cid)
-        require(docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", config)
-                == platform, "image configuration has the wrong platform")
-        settings = json.loads(docker("image", "inspect", "--format", "{{json .Config}}", config))
+        image_id = docker("inspect", "--type", "container", "--format", "{{.Image}}", cid)
+        inspection = json.loads(docker("image", "inspect", "--platform", platform,
+                                       "--format", "{{json .}}", image_id))
+        require(inspection.get("Os") == "linux" and inspection.get("Architecture") == arch,
+                "image configuration has the wrong platform")
+        settings = inspection["Config"]
         require(settings.get("Entrypoint") == [RUNNER_PATH] and not settings.get("Cmd"),
                 "unexpected runner entrypoint or default arguments")
         yield cid
@@ -238,7 +240,8 @@ def verify_local_amd64(reference, approved_workload, lock):
             "expected the macOS pack's Linux ARM64 workload")
     runner_source = attestation["runner_source_digest"]
     require_locked_runner(lock, runner_source, attestation["runner_transport"])
-    labels = json.loads(docker("image", "inspect", "--format", "{{json .Config.Labels}}", reference))
+    labels = json.loads(docker("image", "inspect", "--platform", "linux/amd64",
+                               "--format", "{{json .Config.Labels}}", reference))
     require(isinstance(labels, dict) and labels.get("dev.mitosu.image.id") == attestation["image_id"]
             and labels.get("dev.mitosu.runner.digest") == runner_source,
             "workload image labels differ from the selected profile and locked runner")
