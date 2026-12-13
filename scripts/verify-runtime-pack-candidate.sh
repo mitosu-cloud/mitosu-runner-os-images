@@ -47,10 +47,8 @@ while (($# > 0)); do
   esac
 done
 
-require_command find
-require_command jq
+require_command python3
 require_command realpath
-require_command jsonschema
 
 [[ -n $pack_dir ]] || die '--pack-dir is required'
 pack_dir=$(realpath -e -- "$pack_dir")
@@ -59,7 +57,6 @@ pack_dir=$(realpath -e -- "$pack_dir")
   die 'manifest.json is missing or unsafe'
 manifest=${manifest:-"$pack_dir/manifest.json"}
 [[ -f $manifest && ! -L $manifest ]] || die 'manifest snapshot is missing or unsafe'
-validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$manifest"
 
 if [[ $signed == true ]]; then
   for control_file in manifest.sig manifest.ml-dsa-87.sig; do
@@ -72,20 +69,6 @@ else
       die "unsigned runtime-pack candidate contains $control_file"
   done
 fi
-
-jq -e '
-  ([.artifacts[].name] | length == (unique | length))
-  and ([.artifacts[].path | ascii_downcase] | length == (unique | length))
-  and ([.oci_images[].name] | length == (unique | length))
-  and ([.oci_images[] | select(.attestation != null)
-        | [.attestation.image_id, .attestation.guest_target] | join("\u0000")]
-       | length == (unique | length))
-  and ([.oci_images[]
-        | select((.name == "openshell_supervisor_image"
-                  or .name == "openshell_sandbox_runtime_image")
-                 and .attestation != null)] | length == 0)
-' "$manifest" >/dev/null ||
-  die 'runtime-pack manifest contains duplicate names, paths, attestations, or an attested OpenShell control image'
 
 args=("$pack_dir" --manifest-snapshot "$manifest")
 if [[ $signed == true ]]; then

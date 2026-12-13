@@ -123,6 +123,58 @@ grep -Fq 'artifact size mismatch' "$staging/unsigned-snapshot.log" ||
   fail 'unsigned candidate validator did not check the snapshot inventory'
 pass 'unsigned candidate verification uses the supplied manifest snapshot for the inventory checks'
 
+ambiguous_pack="$staging/ambiguous-pack"
+cp -a -- "$pq_pack" "$ambiguous_pack"
+python3 - "$pq_pack/manifest.json" "$staging" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+source = Path(sys.argv[1]).read_text()
+destination = Path(sys.argv[2])
+duplicate = re.sub(r'"(target_arch)"\s*:\s*("[^"]+")', r'"\1": \2, "\1": \2', source, count=1)
+nested = re.sub(r'"(executable)"\s*:\s*(true|false)', r'"\1": \2, "\1": \2', source, count=1)
+fraction = re.sub(r'"schema_version"\s*:\s*([0-9]+)', r'"schema_version": \1.0', source, count=1)
+assert source != duplicate and source != nested and source != fraction
+(destination / "duplicate.json").write_text(duplicate)
+(destination / "nested.json").write_text(nested)
+(destination / "fraction.json").write_text(fraction)
+(destination / "oversize.json").write_text(source + " " * (1024 * 1024))
+PYTHON
+for fixture in duplicate nested fraction oversize; do
+  install -m 0444 -- "$staging/$fixture.json" "$ambiguous_pack/manifest.json"
+  if "$REPOSITORY_ROOT/scripts/verify-runtime-pack-candidate.sh" --pack-dir "$ambiguous_pack" \
+    >"$staging/$fixture.log" 2>&1; then
+    fail "candidate validator accepted $fixture manifest"
+  fi
+  case "$fixture" in
+    duplicate | nested) reason='duplicate manifest field' ;;
+    fraction) reason='manifest numbers must be integers' ;;
+    oversize) reason='manifest exceeds 1 MiB' ;;
+  esac
+  grep -Fq "$reason" "$staging/$fixture.log" || fail "validator refused $fixture for the wrong reason"
+done
+
+install -m 0444 -- "$staging/duplicate.json" "$ambiguous_pack/manifest.json"
+(
+  REAL_OPENSSL=$(command -v openssl)
+  export REAL_OPENSSL SIGNING_ATTEMPT="$staging/ambiguous-signing-attempt"
+  export PATH="$staging/signing-check-bin:$PATH"
+  if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+    "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" --pack-dir "$ambiguous_pack" \
+    --private-key "$staging/signing-key.pem" --ml-dsa-87-private-key "$staging/pq.pem" \
+    --source "$ambiguous_pack" >"$staging/ambiguous-signing.log" 2>&1; then
+    fail 'signer accepted a manifest with duplicate fields'
+  fi
+  grep -Fq 'duplicate manifest field' "$staging/ambiguous-signing.log" || \
+    fail 'signer refused the manifest for the wrong reason'
+  [[ ! -e $SIGNING_ATTEMPT ]] || fail 'a signature was attempted on the ambiguous manifest'
+)
+[[ ! -e $ambiguous_pack/manifest.sig && ! -e $ambiguous_pack/manifest.ml-dsa-87.sig && \
+   ! -e $ambiguous_pack.signing-lock ]] || fail 'ambiguous manifest left partial signatures or a lock'
+pass 'candidate validation and signing refuse ambiguous or oversized manifest bytes'
+
+
 MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
   "${sign_dual[@]}" >/dev/null
 check_pq=("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/pq.der")

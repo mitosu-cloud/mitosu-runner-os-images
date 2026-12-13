@@ -9,12 +9,52 @@ from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 
+from jsonschema import Draft7Validator, ValidationError
+
+MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_PACK_BYTES = 32 * 1024**3
 CONTROLS = {"manifest.json", "manifest.sig", "manifest.ml-dsa-87.sig", "complete", "ed25519-public-key.hex", "release-handoff.json"}
 
 
 def fail(message):
     raise SystemExit(f"error: {message}")
+
+
+def unique_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate manifest field {key!r}")
+        fields[key] = value
+    return fields
+
+
+def reject_non_integer(value):
+    raise ValueError(f"manifest numbers must be integers ({value[:40]!r})")
+
+
+def load_manifest(path):
+    with path.open("rb") as stream:
+        data = stream.read(MAX_MANIFEST_BYTES + 1)
+    if len(data) > MAX_MANIFEST_BYTES:
+        fail("manifest exceeds 1 MiB")
+    try:
+        manifest = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=unique_fields,
+            parse_float=reject_non_integer,
+            parse_constant=reject_non_integer,
+        )
+    except (ValueError, RecursionError) as error:
+        fail(f"invalid runtime-pack manifest JSON: {error}")
+
+    schema_path = Path(__file__).resolve().parents[1] / "schemas/runtime-pack.schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    try:
+        Draft7Validator(schema).validate(manifest)
+    except ValidationError as error:
+        fail(f"invalid runtime-pack manifest schema: {error.message}")
+    return manifest
 
 
 def paths_valid(paths):
@@ -49,7 +89,7 @@ def main():
     parser.add_argument("--manifest-snapshot", type=Path)
     args = parser.parse_args()
     manifest_path = args.manifest_snapshot or (args.pack / "manifest.json")
-    manifest = json.loads(manifest_path.read_text())
+    manifest = load_manifest(manifest_path)
     artifacts = manifest["artifacts"]
     paths_valid([item["path"] for item in artifacts])
     paths_valid([item.get("transport", item)["path"] for item in artifacts])
@@ -59,10 +99,25 @@ def main():
     transport_total = sum(item.get("transport", item)["size"] for item in artifacts)
     if max(total, transport_total) > MAX_PACK_BYTES:
         fail("runtime pack exceeds 32 GiB")
-    images = {item["name"] for item in manifest["oci_images"]}
-    if manifest["schema_version"] == 3 and (
-        ("openshell_supervisor_image" in images) != ("openshell_sandbox_runtime_image" in images)
-    ):
+    images = manifest["oci_images"]
+    image_names = {item["name"] for item in images}
+    if len(image_names) != len(images):
+        fail("duplicate OCI image name")
+
+    control_images = {"openshell_supervisor_image", "openshell_sandbox_runtime_image"}
+    identities = set()
+    for item in images:
+        if "attestation" not in item:
+            continue
+        if item["name"] in control_images:
+            fail("OpenShell control images must not include a workload attestation")
+        attestation = item["attestation"]
+        identity = (attestation["image_id"], attestation["guest_target"])
+        if identity in identities:
+            fail("duplicate attested image and guest target")
+        identities.add(identity)
+
+    if manifest["schema_version"] == 3 and len(image_names & control_images) == 1:
         fail("OpenShell runtime images must be supplied together")
 
     expected = {"manifest.json"}
