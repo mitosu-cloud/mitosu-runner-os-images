@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import subprocess
 import sys
 import tarfile
@@ -17,6 +18,7 @@ import tempfile
 PROFILE = "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s"
 RUNNER = "ghcr.io/mitosu-cloud/mitosurunner"
 RUNNER_PATH = "/usr/local/bin/mitosurunner"
+GUEST_INIT_PATH = "/usr/local/libexec/mitosu-runner-vm-init"
 MARKER = "/usr/share/mitosu/image.json"
 DIGEST = r"sha256:[a-f0-9]{64}"
 MAX_ROOTFS_BYTES = 32 * 1024**3
@@ -25,6 +27,7 @@ MAX_VM_BINDING_TRANSPORT_BYTES = 64 * 1024
 GITHUB_ASSET_LIMIT = 2 * 1024**3
 VM_WORKLOADS = {"ubuntu-26.04-node", "ubuntu-26.04-python"}
 RUNNER_FILE_LIMIT = 128 << 20
+GUEST_INIT_LIMIT = 16 << 20
 OCI_METADATA_LIMIT = 64 << 10
 
 
@@ -363,6 +366,10 @@ def read_guest_file(rootfs, path, limit, keep_bytes=False):
         permissions = int(mode[1], 8)
         require(permissions & 0o111 and not permissions & 0o6000,
                 "guest runner must be executable without a set-ID bit")
+    if path == GUEST_INIT_PATH:
+        permissions = int(mode[1], 8)
+        require(permissions & 0o111 and not permissions & 0o6022,
+                "guest init must be executable without set-ID or group and other write bits")
     with subprocess.Popen(["debugfs", "-R", f"cat {path}", rootfs],
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
@@ -412,6 +419,8 @@ def verify_guest_rootfs(directory, lock, target_os):
     require(VM_WORKLOADS <= ids and len(ids) == len(workloads),
             "VM rootfs requires distinct attested Node and Python workloads")
     artifacts = manifest["artifacts"]
+    elf_policy = Path(__file__).with_name("verify-openshell-driver-provenance.py")
+    check_linux_elf = runpy.run_path(str(elf_policy))["check_linux_elf"]
 
     def required_artifact(name):
         matches = [artifact for artifact in artifacts if artifact["name"] == name]
@@ -429,7 +438,9 @@ def verify_guest_rootfs(directory, lock, target_os):
                 return read_guest_file(disk, path, limit, keep_bytes=keep_bytes)
 
             verify_workload_files(reader, architectures[guest_arch], record, lock)
-        print("Verified packaged runner, image marker, and rootfs binding in", name)
+            _, init = reader(GUEST_INIT_PATH, GUEST_INIT_LIMIT, keep_bytes=True)
+            check_linux_elf(init, "guest init", guest_arch, static=True)
+        print("Verified packaged runner, guest init, image marker, and rootfs binding in", name)
 
 
 def verify_workload_index(reference):

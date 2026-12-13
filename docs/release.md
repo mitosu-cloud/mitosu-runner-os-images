@@ -141,7 +141,8 @@ The verifier requests XML from `codesign` and requires the entitlement to be
 boolean true. The native job also reads the packaged Node and Python ext4
 filesystems using read-only `debugfs`. It compares each guest's image marker
 with the attestation and checks the exact runner executable against the
-ARM64 hybrid-transport lock. The job
+ARM64 hybrid-transport lock. It also verifies the Linux ARM64 guest init is
+a static executable with restricted permissions. The job
 authenticates the rootfs bytes before inspection and never mounts the image
 or runs guest code. Run `python3 scripts/verify-runner-images.py
 verify-macos-rootfs /path/to/pack` with `zstd` and `debugfs` on PATH to
@@ -152,7 +153,8 @@ Set `target_os` to `linux` for AMD64 or ARM64. The protected job runs
 with the independently authenticated runner lock. It reads each ext4 image
 without mounting it, checks the signed binding and marker, and verifies
 that the packaged runner matches the locked hybrid-transport binary for
-the selected architecture. The signer uses one private copy of the
+the selected architecture. It applies the same guest init checks for the
+selected architecture. The signer uses one private copy of the
 approved manifest for both detached signatures on either platform.
 
 The agent authenticates transport bytes before bounded in-process expansion,

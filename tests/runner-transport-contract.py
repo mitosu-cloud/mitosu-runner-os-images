@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -455,7 +456,16 @@ class MacGuestRootfs(unittest.TestCase):
         self.make_workload("ubuntu-26.04-node", compressed=False)
         self.make_workload("ubuntu-26.04-python", compressed=True)
 
-    def make_workload(self, image_id, compressed, *, runner=True, executable=True, marker=True):
+    def make_guest_init(self, machine):
+        binary = bytearray(64 + 2 * 56 + 32)
+        binary[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HH", binary, 16, 2, machine)
+        struct.pack_into("<QQ14xHH", binary, 24, 0x401000, 64, 56, 2)
+        struct.pack_into("<IIQQ8xQQ", binary, 64, 1, 5, 176, 0x401000, 32, 32)
+        return binary
+
+    def make_workload(self, image_id, compressed, *, runner=True, executable=True, marker=True,
+                      init=True, init_machine=None, init_mode=0o755, init_interpreter=False):
         with tempfile.TemporaryDirectory(dir=self.directory) as files:
             files = Path(files)
             runner_path = files / images.RUNNER_PATH.lstrip("/")
@@ -463,6 +473,16 @@ class MacGuestRootfs(unittest.TestCase):
             if runner:
                 runner_path.write_bytes(self.runner)
                 runner_path.chmod(0o755 if executable else 0o644)
+            if init:
+                init_path = files / images.GUEST_INIT_PATH.lstrip("/")
+                init_path.parent.mkdir(parents=True)
+                if init_machine is None:
+                    init_machine = 62 if self.guest_arch == "x86_64" else 183
+                binary = self.make_guest_init(init_machine)
+                if init_interpreter:
+                    struct.pack_into("<I", binary, 120, 3)
+                init_path.write_bytes(binary)
+                init_path.chmod(init_mode)
             marker_path = files / images.MARKER.lstrip("/")
             marker_path.parent.mkdir(parents=True)
             image_marker = json.loads((ROOT / "tests/common/image-marker.valid.json").read_bytes())
@@ -542,6 +562,20 @@ class MacGuestRootfs(unittest.TestCase):
         for available, error in [(False, "missing guest file"), (True, "runner must be executable")]:
             with self.subTest(available=available):
                 self.make_workload("ubuntu-26.04-node", compressed=False, runner=available, executable=False)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.verify()
+
+    def test_rehashed_rootfs_rejects_unusable_guest_init(self):
+        foreign = 183 if self.guest_arch == "x86_64" else 62
+        for options, error in [
+            ({"init": False}, "missing guest file"),
+            ({"init_mode": 0o644}, "guest init must be executable"),
+            ({"init_mode": 0o775}, "guest init must be executable"),
+            ({"init_machine": foreign}, "guest init must be a Linux"),
+            ({"init_interpreter": True}, "guest init must be statically linked"),
+        ]:
+            with self.subTest(options=options):
+                self.make_workload("ubuntu-26.04-python", compressed=True, **options)
                 with self.assertRaisesRegex(ValueError, error):
                     self.verify()
 
