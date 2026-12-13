@@ -99,11 +99,15 @@ bindings identify the final bytes. Before the release signing job can run,
 an Apple Silicon verifier checks the staged archive against both approved
 hashes without running its payloads.
 It requires a valid Tlaloc Developer ID Application signature and the
-Hypervisor entitlement on both VM executables. The verifier requests XML
-from `codesign` and requires the entitlement to be boolean true. The native
-job also reads the packaged Node and Python ext4 filesystems using read-only
-`debugfs`. It compares each guest's image marker with the attestation and
-checks the exact runner executable against the ARM64 hybrid-transport lock. The job
+Hypervisor entitlement on both VM executables. It also checks the same
+team's signature on `libkrun` and `libkrunfw`, both as standalone artifacts
+and inside the OpenShell driver. Sign the libraries before compression and
+embedding so the recorded hashes cover the bytes the hardened VM will load.
+The verifier requests XML from `codesign` and requires the entitlement to be
+boolean true. The native job also reads the packaged Node and Python ext4
+filesystems using read-only `debugfs`. It compares each guest's image marker
+with the attestation and checks the exact runner executable against the
+ARM64 hybrid-transport lock. The job
 authenticates the rootfs bytes before inspection and never mounts the image
 or runs guest code. Run `python3 scripts/verify-runner-images.py
 verify-macos-rootfs /path/to/pack` with `zstd` and `debugfs` on PATH to

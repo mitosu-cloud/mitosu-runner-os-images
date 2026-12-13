@@ -28,7 +28,7 @@ import sys
 from unittest.mock import patch
 
 verifier = runpy.run_path(sys.argv[1])
-verify = verifier['verify_darwin_executable']
+verify = verifier['verify_darwin_signature']
 fixture = verifier['ARM64_MACHO']
 hypervisor = 'com.apple.security.hypervisor'
 
@@ -39,7 +39,7 @@ for attributes in ({hypervisor: True}, {}, {hypervisor: False}, {hypervisor: 'tr
             subprocess.CompletedProcess([], 0, plistlib.dumps(attributes)),
         )
         try:
-            verify(fixture, 'VM fixture')
+            verify(fixture, 'VM fixture', require_hypervisor=True)
         except SystemExit as error:
             assert attributes.get(hypervisor) is not True
             assert 'must be signed with the Hypervisor entitlement' in str(error)
@@ -370,6 +370,49 @@ jq '.oci_images' "$mac_pack/manifest.json" >"$staging/macos-images.json"
   --oci-images "$staging/macos-images.json" --compression zstd "${mac_artifacts[@]}" >/dev/null
 "$mac_validator" --pack-dir "$mac_compressed" --target-os macos --github-release >/dev/null
 pass 'macOS release proof covers the compressed artifact bytes'
+
+python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" "$mac_compressed" <<'PY'
+from pathlib import Path
+import plistlib
+import runpy
+import subprocess
+import sys
+from unittest.mock import patch
+
+script, pack = sys.argv[1:]
+verifier = runpy.run_path(script)
+macho = verifier['ARM64_MACHO'] + bytes.fromhex('0000000002000000') + b'\0' * 16
+libraries = {
+    macho + b'library': 'libkrun',
+    macho + b'firmware': 'libkrunfw',
+    macho + b'libkrun fixture\n': 'embedded libkrun.dylib',
+    macho + b'libkrunfw fixture\n': 'embedded libkrunfw.5.dylib',
+}
+
+for denied in (None, *libraries):
+    checked = []
+
+    def codesign(args, **kwargs):
+        if args[1] == '--verify':
+            assert args[-2] == '=' + verifier['DEVELOPER_ID_REQUIREMENT']
+            binary = Path(args[-1]).read_bytes()
+            checked.append(binary)
+            return subprocess.CompletedProcess(args, int(binary == denied))
+        assert args[1:-1] == ['--display', '--xml', '--entitlements', '-']
+        return subprocess.CompletedProcess(args, 0, plistlib.dumps({'com.apple.security.hypervisor': True}))
+
+    with patch('sys.argv', [script, pack, '--verify-darwin-signatures']), \
+            patch('platform.system', return_value='Darwin'), patch('platform.machine', return_value='arm64'), \
+            patch('subprocess.run', side_effect=codesign):
+        try:
+            verifier['main']()
+        except SystemExit as error:
+            assert denied is not None
+            assert str(error) == f'error: {libraries[denied]} must have a valid Tlaloc Developer ID signature'
+        else:
+            assert denied is None and len(checked) == 6 and libraries.keys() <= set(checked)
+PY
+pass 'native release requires the approved signature on all standalone and embedded VM libraries'
 
 cp "$mac_pack/manifest.json" "$staging/mac-manifest.json"
 darwin_binding=libkrun_runtime_binding

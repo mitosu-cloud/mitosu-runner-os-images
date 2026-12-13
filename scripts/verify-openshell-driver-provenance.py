@@ -169,7 +169,7 @@ def target(manifest):
     return os_name
 
 
-def verify_darwin_executable(binary, name):
+def verify_darwin_signature(binary, name, *, require_hypervisor=False):
     require(binary.startswith(ARM64_MACHO), f"{name} must be a thin ARM64 Mach-O")
     with tempfile.NamedTemporaryFile(prefix="mitosu-native-runtime-") as signed:
         signed.write(binary)
@@ -179,6 +179,8 @@ def verify_darwin_executable(binary, name):
             capture_output=True, timeout=20,
         )
         require(signature.returncode == 0, f"{name} must have a valid Tlaloc Developer ID signature")
+        if not require_hypervisor:
+            return
         entitlements = subprocess.run(
             ["/usr/bin/codesign", "--display", "--xml", "--entitlements", "-", signed.name],
             capture_output=True, timeout=20,
@@ -204,13 +206,16 @@ def binding(pack, manifest, name):
     return value
 
 
-def verify_darwin_mode_a(pack, manifest, host_item):
+def verify_darwin_mode_a(pack, manifest, host_item, *, verify_signatures):
     libraries = [artifact(manifest, name) for name in ("libkrun", "libkrunfw")]
     for library in libraries:
+        binary = expand_artifact(pack, library, MAX_EMBEDDED_BYTES)
         require(
-            expand_artifact(pack, library, MAX_EMBEDDED_BYTES).startswith(ARM64_MACHO),
+            binary.startswith(ARM64_MACHO),
             f"{library['name']} must be a thin ARM64 Mach-O library",
         )
+        if verify_signatures:
+            verify_darwin_signature(binary, library["name"])
     scoped_sync = binding(pack, manifest, "libkrun_runtime_binding")
     require(
         scoped_sync.get("scoped_sync_abi") == 1
@@ -263,10 +268,10 @@ def main():
         require(host_item["executable"] is True, "libkrun VM host must be executable")
         host = expand_artifact(args.pack, host_item, MAX_DRIVER_BYTES)
         require(host.startswith(ARM64_MACHO), "macOS libkrun VM host must be a thin ARM64 Mach-O")
-        verify_darwin_mode_a(args.pack, manifest, host_item)
+        verify_darwin_mode_a(args.pack, manifest, host_item, verify_signatures=args.verify_darwin_signatures)
         if args.verify_darwin_signatures:
-            verify_darwin_executable(host, "libkrun VM host")
-            verify_darwin_executable(driver, "OpenShell VM driver")
+            verify_darwin_signature(host, "libkrun VM host", require_hypervisor=True)
+            verify_darwin_signature(driver, "OpenShell VM driver", require_hypervisor=True)
     provenance_bytes = expand_artifact(args.pack, provenance_item, MAX_PROVENANCE_BYTES)
     try:
         provenance = json.loads(provenance_bytes, object_pairs_hook=unique_object)
@@ -310,6 +315,9 @@ def main():
     )
 
     expanded = {name: embedded_blob(driver, entry) for name, entry in by_name.items()}
+    if args.verify_darwin_signatures:
+        for name in sorted(RUNTIME_LIBRARIES[os_name]):
+            verify_darwin_signature(expanded[name], f"embedded {name.removesuffix('.zst')}")
     for name, binary_name in [
         ("openshell-supervisor.zst", "openshell-supervisor"),
         ("openshell-sandbox.zst", "openshell-sandbox"),
