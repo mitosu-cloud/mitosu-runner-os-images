@@ -59,7 +59,7 @@ def stopped_container(image, arch):
         docker("rm", "--volumes", cid)
 
 
-def read_file(cid, path, limit, keep_bytes=False):
+def read_file(cid, path, limit, keep_bytes=False, expected_sha512=None):
     with subprocess.Popen(["docker", "cp", f"{cid}:{path}", "-"], stdout=subprocess.PIPE) as proc:
         try:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
@@ -67,7 +67,9 @@ def read_file(cid, path, limit, keep_bytes=False):
                 require(entry is not None and entry.isfile() and Path(entry.name).name == Path(path).name
                         and 0 < entry.size <= limit, f"invalid image file at {path}")
                 with archive.extractfile(entry) as stream:
-                    result = hash_stream(stream, entry.size, keep_bytes=keep_bytes)
+                    result = hash_stream(
+                        stream, entry.size, keep_bytes=keep_bytes, expected_sha512=expected_sha512,
+                    )
                 require(archive.next() is None, f"unexpected files alongside {path}")
             while proc.stdout.read(65536):
                 pass
@@ -82,7 +84,7 @@ def qualify(reference):
     require(re.fullmatch(re.escape(RUNNER) + "@" + DIGEST, reference),
             "an immutable runner index reference is required")
     index = json.loads(docker("buildx", "imagetools", "inspect", "--raw", reference))
-    hashes = {}
+    sha256, sha512 = {}, {}
     for arch in ("amd64", "arm64"):
         children = [m["digest"] for m in index["manifests"]
                     if m.get("platform", {}).get("os") == "linux"
@@ -98,19 +100,30 @@ def qualify(reference):
                         "--entrypoint", RUNNER_PATH, image, "check-transport")
         require(result == PROFILE, f"linux/{arch} runner failed the hybrid transport check")
         with stopped_container(image, arch) as cid:
-            hashes[arch], _ = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)
-    return runner_lock(reference, hashes)
+            sha256[arch], executable = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT, keep_bytes=True)
+            sha512[arch] = hashlib.sha512(executable).hexdigest()
+    return runner_lock(reference, sha256, sha512)
 
 
-def runner_lock(reference, hashes):
-    return dict(schema_version=1, status="locked", repository=RUNNER,
+def runner_lock(reference, sha256, sha512):
+    return dict(schema_version=2, status="locked", repository=RUNNER,
                 index_digest=reference.split("@")[1], verified_transport=PROFILE,
-                binary_path=RUNNER_PATH, binary_sha256=hashes)
+                binary_path=RUNNER_PATH, binary_sha256=sha256, binary_sha512=sha512)
+
+
+def runner_sha512(lock, arch):
+    if lock["schema_version"] == 1:
+        return None
+    require(lock["schema_version"] == 2, "unsupported runner lock schema")
+    digest = lock["binary_sha512"][arch]
+    require(isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{128}", digest) is not None,
+            "invalid locked runner SHA-512")
+    return digest
 
 
 def verify_workload(cid, arch, attestation, lock):
-    def reader(path, limit, keep_bytes=False):
-        return read_file(cid, path, limit, keep_bytes=keep_bytes)
+    def reader(path, limit, keep_bytes=False, expected_sha512=None):
+        return read_file(cid, path, limit, keep_bytes=keep_bytes, expected_sha512=expected_sha512)
 
     return verify_workload_files(reader, arch, attestation, lock)
 
@@ -148,12 +161,12 @@ def verify_archive(path, lock, *, extract=None, staged_layout=None):
 def inspect_candidate(path, source_revision):
     require(re.fullmatch(r"[a-f0-9]{40}", source_revision), "expected a full runner source revision")
     result = inspect_runner_archive(path, source_revision=source_revision)
-    return runner_lock(result["reference"], result["binary_sha256"])
+    return runner_lock(result["reference"], result["binary_sha256"], result["binary_sha512"])
 
 
 def inspect_runner_archive(path, *, lock=None, source_revision=None, extract=None, staged_layout=None):
     require(path.is_file() and path.stat().st_size <= 2 * RUNNER_FILE_LIMIT, "invalid runner archive size")
-    hashes = {}
+    sha256, sha512 = {}, {}
     executable = None
     if staged_layout is not None:
         blob_directory = staged_layout / "blobs/sha256"
@@ -182,7 +195,7 @@ def inspect_runner_archive(path, *, lock=None, source_revision=None, extract=Non
         for descriptor in index["manifests"]:
             platform = descriptor["platform"]
             arch = platform["architecture"]
-            require(platform["os"] == "linux" and arch in ("amd64", "arm64") and arch not in hashes,
+            require(platform["os"] == "linux" and arch in ("amd64", "arm64") and arch not in sha256,
                     "unexpected or duplicate runner platform")
             manifest = json.loads(read_blob(descriptor, OCI_METADATA_LIMIT))
             config = json.loads(read_blob(manifest["config"], OCI_METADATA_LIMIT))
@@ -205,11 +218,15 @@ def inspect_runner_archive(path, *, lock=None, source_revision=None, extract=Non
                 require(entry.mode & 0o111, "archived runner is not executable")
                 selected = extract is not None and extract[0] == arch
                 with filesystem.extractfile(entry) as stream:
-                    hashes[arch], payload = hash_stream(stream, entry.size, keep_bytes=selected)
+                    sha256[arch], payload = hash_stream(stream, entry.size, keep_bytes=True)
+                sha512[arch] = hashlib.sha512(payload).hexdigest()
                 if selected:
                     executable = payload
             if lock is not None:
-                require(hashes[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+                require(sha256[arch] == lock["binary_sha256"][arch], "archived runner binary hash mismatch")
+                expected = runner_sha512(lock, arch)
+                if expected is not None:
+                    require(sha512[arch] == expected, "archived runner binary SHA-512 mismatch")
     if staged_layout is not None:
         (staged_layout / "index.json").write_text(json.dumps(layout) + "\n")
         (staged_layout / "oci-layout").write_text('{"imageLayoutVersion":"1.0.0"}\n')
@@ -218,7 +235,8 @@ def inspect_runner_archive(path, *, lock=None, source_revision=None, extract=Non
         with extract[1].open("xb") as destination:
             destination.write(executable)
             os.fchmod(destination.fileno(), 0o755)
-    return {"status": "verified-archive", "reference": reference, "binary_sha256": hashes}
+    return {"status": "verified-archive", "reference": reference,
+            "binary_sha256": sha256, "binary_sha512": sha512}
 
 
 def stage_runner_layout(path, lock, destination):
@@ -253,7 +271,8 @@ def verify_amd64_counterpart(cid, attestation, lock):
     _, raw = read_file(cid, MARKER, 65536, keep_bytes=True)
     marker = json.loads(raw)
     verify_workload_marker(marker, "amd64", attestation)
-    verify_runner_binary(read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT)[0], "amd64", lock)
+    digest, _ = read_file(cid, RUNNER_PATH, RUNNER_FILE_LIMIT, expected_sha512=runner_sha512(lock, "amd64"))
+    verify_runner_binary(digest, "amd64", lock)
     return marker
 
 
@@ -279,7 +298,8 @@ def verify_workload_files(reader, arch, attestation, lock):
     require(marker_hash == attestation["marker_sha256"], "signed image marker hash mismatch")
     marker = json.loads(raw)
     verify_workload_marker(marker, arch, attestation)
-    verify_runner_binary(reader(RUNNER_PATH, RUNNER_FILE_LIMIT)[0], arch, lock)
+    digest, _ = reader(RUNNER_PATH, RUNNER_FILE_LIMIT, expected_sha512=runner_sha512(lock, arch))
+    verify_runner_binary(digest, arch, lock)
     return marker
 
 
@@ -314,7 +334,7 @@ def hash_stream(stream, size, *, sparse=None, keep_bytes=False, expected_sha512=
                 sparse.seek(len(block), os.SEEK_CUR)
     require(read == size, "rootfs or guest file does not match its declared size")
     if sha512 is not None:
-        require(sha512.hexdigest() == expected_sha512, "guest artifact SHA-512 mismatch")
+        require(sha512.hexdigest() == expected_sha512, "artifact SHA-512 mismatch")
     if sparse is not None:
         sparse.truncate(size)
     return digest.hexdigest(), content
@@ -362,7 +382,7 @@ def verified_artifact(directory, artifact, max_size, max_transport_size=GITHUB_A
         yield expanded
 
 
-def read_guest_file(rootfs, path, limit, keep_bytes=False):
+def read_guest_file(rootfs, path, limit, keep_bytes=False, expected_sha512=None):
     env = dict(os.environ, LC_ALL="C")
     # Read through userspace without mounting the candidate or running guest code.
     metadata = subprocess.check_output(
@@ -383,7 +403,9 @@ def read_guest_file(rootfs, path, limit, keep_bytes=False):
     with subprocess.Popen(["debugfs", "-R", f"cat {path}", rootfs],
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
-            result = hash_stream(process.stdout, int(size[1]), keep_bytes=keep_bytes)
+            result = hash_stream(
+                process.stdout, int(size[1]), keep_bytes=keep_bytes, expected_sha512=expected_sha512,
+            )
             require(process.wait(timeout=20) == 0, f"could not read guest file: {path}")
             return result
         finally:
@@ -444,8 +466,8 @@ def verify_guest_rootfs(directory, lock, target_os):
         binding = required_artifact(name + "_binding")
         verify_vm_binding(directory, binding, entry, rootfs, guest_arch)
         with verified_artifact(directory, rootfs, MAX_ROOTFS_BYTES) as disk:
-            def reader(path, limit, keep_bytes=False):
-                return read_guest_file(disk, path, limit, keep_bytes=keep_bytes)
+            def reader(path, limit, keep_bytes=False, expected_sha512=None):
+                return read_guest_file(disk, path, limit, keep_bytes=keep_bytes, expected_sha512=expected_sha512)
 
             verify_workload_files(reader, architectures[guest_arch], record, lock)
             _, init = reader(GUEST_INIT_PATH, GUEST_INIT_LIMIT, keep_bytes=True)

@@ -69,9 +69,10 @@ The runtime-pack scripts implement the byte-level contract consumed by
 
 Official new packs use an explicit GitHub Release download directory:
 `https://github.com/mitosu-cloud/mitosu-runner-os-images/releases/download/runtime-pack-<pack_id>/`.
-Schema 3 preserves each installed artifact's path, size, SHA-256 and executable
-bit and adds signed `transport` metadata: `compression: zstd`, flat source path,
-compressed size and compressed SHA-256. Build with `--compression zstd` in
+Schema 4 records each installed artifact's path, size, SHA-256, SHA-512 and
+executable bit. The signed `transport` metadata carries the flat source path,
+`zstd` compression type, compressed size and both digests. Build with
+`--compression zstd` in
 `scripts/assemble-runtime-pack.sh`. The source pack contains the compressed
 payloads only; verification checks both representations. Each release asset
 must be below GitHub's 2 GiB per-file limit.
@@ -367,8 +368,9 @@ scripts/runner-lock-proof.sh sign locks/runner.json "$RUNNER_OCI_ARCHIVE" \
   "$RUNNER_LOCK_PUBLIC_DER" "$RUNNER_LOCK_PRIVATE_PEM"
 ```
 
-The command verifies the archive's index and both runner executable hashes
-before signing. Set `MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64` to the printed
+The command requires a schema 2 runner lock. It verifies the archive's OCI
+index by SHA-256 and checks both SHA-256 and SHA-512 for each platform's
+executable before signing. Set `MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64` to the printed
 signature and `MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64` to the independently
 provisioned public DER in unwrapped base64. Both are public repository variables
 used by the protected signer and publisher. Keep the private key offline.

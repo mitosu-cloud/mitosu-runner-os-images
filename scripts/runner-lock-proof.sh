@@ -15,7 +15,7 @@ usage:
   runner-lock-proof.sh sign LOCK OCI_ARCHIVE PUBLIC_DER PRIVATE_PEM
   runner-lock-proof.sh verify LOCK
 
-Sign checks both platform binaries and prints a detached base64 proof.
+Sign checks both platform binaries against a schema 2 lock and prints a detached base64 proof.
 Verify reads RUNNER_LOCK_PIN_B64, RUNNER_LOCK_PROOF_B64, APPROVAL_PIN_B64 and
 PACK_PIN_B64. It writes only the exact authenticated lock bytes to stdout.
 EOF
@@ -67,6 +67,8 @@ SNAPSHOT
 validate_json_schema "$REPOSITORY_ROOT/schemas/runner-lock.schema.json" "$snapshot" >&2
 jq -e '.status == "locked" and .repository == "ghcr.io/mitosu-cloud/mitosurunner"' "$snapshot" >/dev/null ||
   die 'expected a qualified runner lock'
+jq -e '.schema_version == 2' "$snapshot" >/dev/null ||
+  die 'runner lock approval requires schema 2 with SHA-512 for both binaries'
 {
   printf 'mitosu-runner-image-lock-v1\0'
   cat -- "$snapshot"

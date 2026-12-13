@@ -1,12 +1,12 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://mitosu.dev/schemas/runner-binary-lock-v1.json",
+  "$id": "https://mitosu.dev/schemas/runner-binary-lock.json",
   "title": "Mitosu runner image input lock",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "status", "repository", "index_digest", "binary_path", "verified_transport", "binary_sha256"],
   "properties": {
-    "schema_version": { "const": 1 },
+    "schema_version": { "enum": [1, 2] },
     "status": { "enum": ["pending", "locked"] },
     "repository": {
       "type": "string",
@@ -28,9 +28,35 @@
         "arm64": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
       }
     },
+    "binary_sha512": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["amd64", "arm64"],
+      "properties": {
+        "amd64": { "$ref": "#/definitions/sha512" },
+        "arm64": { "$ref": "#/definitions/sha512" }
+      }
+    },
     "binary_path": { "const": "/usr/local/bin/mitosurunner" }
   },
+  "definitions": {
+    "sha512": {
+      "type": "string",
+      "minLength": 128,
+      "maxLength": 128,
+      "pattern": "^[a-f0-9]{128}$"
+    }
+  },
   "allOf": [
+    {
+      "if": { "properties": { "schema_version": { "const": 2 } } },
+      "then": {
+        "required": ["binary_sha512"],
+        "if": { "properties": { "status": { "const": "locked" } } },
+        "then": { "properties": { "binary_sha512": { "type": "object" } } }
+      },
+      "else": { "not": { "required": ["binary_sha512"] } }
+    },
     {
       "if": { "properties": { "status": { "const": "locked" } } },
       "then": {

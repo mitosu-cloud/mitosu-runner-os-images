@@ -39,10 +39,11 @@ class RunnerArchive(unittest.TestCase):
             files[f"blobs/sha256/{digest}"] = contents
             return {"digest": f"sha256:{digest}", "size": len(contents)}
 
-        files, platforms, hashes = {}, [], {}
+        files, platforms, sha256, sha512 = {}, [], {}, {}
         for arch in ("amd64", "arm64"):
             executable = f"runner-{arch}".encode()
-            hashes[arch] = hashlib.sha256(executable).hexdigest()
+            sha256[arch] = hashlib.sha256(executable).hexdigest()
+            sha512[arch] = hashlib.sha512(executable).hexdigest()
             layer = io.BytesIO()
             with tarfile.open(fileobj=layer, mode="w:gz") as filesystem:
                 self.add(filesystem, images.RUNNER_PATH.lstrip("/"), executable, mode=0o755)
@@ -55,7 +56,7 @@ class RunnerArchive(unittest.TestCase):
             manifest = blob({"config": config, "layers": [layer_descriptor]})
             platforms.append(dict(manifest, platform=platform))
         index = blob({"manifests": platforms})
-        lock = dict(images.load_runner_lock(), index_digest=index["digest"], binary_sha256=hashes)
+        lock = images.runner_lock(images.RUNNER + "@" + index["digest"], sha256, sha512)
         files["index.json"] = json.dumps({"schemaVersion": 2, "manifests": [index]}).encode()
         files["oci-layout"] = b'{"imageLayoutVersion":"1.0.0"}'
         return files, lock, layer_descriptor
@@ -71,7 +72,9 @@ class RunnerArchive(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "runner.tar"
             self.write_archive(path, files)
-            self.assertEqual(images.verify_archive(path, lock)["binary_sha256"], hashes)
+            receipt = images.verify_archive(path, lock)
+            self.assertEqual(receipt["binary_sha256"], hashes)
+            self.assertEqual(receipt["binary_sha512"], lock["binary_sha512"])
             for arch in ("amd64", "arm64"):
                 destination = Path(directory) / arch
                 images.verify_archive(path, lock, extract=(arch, destination))
@@ -86,6 +89,10 @@ class RunnerArchive(unittest.TestCase):
             destination = Path(directory) / "unverified"
             with self.assertRaisesRegex(ValueError, "binary hash mismatch"):
                 images.verify_archive(path, wrong_binary, extract=("amd64", destination))
+            self.assertFalse(destination.exists())
+            wrong_sha512 = dict(lock, binary_sha512=dict(lock["binary_sha512"], arm64="0" * 128))
+            with self.assertRaisesRegex(ValueError, "archived runner binary SHA-512 mismatch"):
+                images.verify_archive(path, wrong_sha512, extract=("amd64", destination))
             self.assertFalse(destination.exists())
             layer_name = layer_descriptor["digest"].replace(":", "/")
             contents = files[f"blobs/{layer_name}"]
@@ -150,6 +157,19 @@ class RunnerArchive(unittest.TestCase):
             rejected = subprocess.run(arguments, capture_output=True)
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn(b"archived runner binary hash mismatch", rejected.stderr)
+            lock["binary_sha256"]["arm64"] = hashlib.sha256(b"runner-arm64").hexdigest()
+            lock["binary_sha512"]["arm64"] = "0" * 128
+            lock_path.write_text(json.dumps(lock))
+            rejected = subprocess.run(arguments, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"archived runner binary SHA-512 mismatch", rejected.stderr)
+
+            lock["schema_version"] = 1
+            del lock["binary_sha512"]
+            lock_path.write_text(json.dumps(lock))
+            rejected = subprocess.run(arguments, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"approval requires schema 2", rejected.stderr)
 
     def test_staged_layout_contains_only_the_approved_image(self):
         files, lock, layer = self.fixture()
@@ -224,11 +244,12 @@ class PackagedRunner(unittest.TestCase):
         return hashlib.sha256(raw).hexdigest(), raw
 
     def verify(self):
-        def read(_, path, limit, keep_bytes=False):
+        def read(_, path, limit, keep_bytes=False, expected_sha512=None):
             if path == images.MARKER:
                 self.assertTrue(keep_bytes)
                 return self.marker_file()
             self.assertEqual(path, images.RUNNER_PATH)
+            self.assertEqual(expected_sha512, self.lock["binary_sha512"][self.arch])
             return self.binary_hash, b""
 
         with patch.object(images, "read_file", side_effect=read):
@@ -375,11 +396,12 @@ class ReleaseWorkloadPlatforms(unittest.TestCase):
             self.platforms.append(arch)
             return contextlib.nullcontext(arch)
 
-        def read(arch, path, limit, keep_bytes=False):
+        def read(arch, path, limit, keep_bytes=False, expected_sha512=None):
             if path == images.MARKER:
                 self.assertTrue(keep_bytes)
                 return self.marker_file(arch)
             self.assertEqual(path, images.RUNNER_PATH)
+            self.assertEqual(expected_sha512, self.lock["binary_sha512"][arch])
             return self.hashes[arch], b""
 
         with patch.object(images, "docker", side_effect=docker), \
@@ -454,6 +476,7 @@ class MacGuestRootfs(unittest.TestCase):
         self.lock = images.load_runner_lock()
         self.runner = b"expected native runner bytes"
         self.lock["binary_sha256"][self.platform] = hashlib.sha256(self.runner).hexdigest()
+        self.lock["binary_sha512"][self.platform] = hashlib.sha512(self.runner).hexdigest()
         self.manifest = dict(target_os=self.target_os, target_arch=self.guest_arch, oci_images=[], artifacts=[])
         self.make_workload("ubuntu-26.04-node", compressed=False)
         self.make_workload("ubuntu-26.04-python", compressed=True)
@@ -552,7 +575,7 @@ class MacGuestRootfs(unittest.TestCase):
     def test_rehashed_rootfs_with_alternate_runner_is_rejected(self):
         self.runner = b"wrong native runner bytes"
         self.make_workload("ubuntu-26.04-python", compressed=True)
-        with self.assertRaisesRegex(ValueError, "runner binary hash mismatch"):
+        with self.assertRaisesRegex(ValueError, "artifact SHA-512 mismatch"):
             self.verify()
 
     def test_rehashed_rootfs_with_altered_marker_is_rejected(self):
@@ -640,6 +663,11 @@ class MacGuestRootfs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid guest artifact transport"):
             self.verify()
 
+    def test_runner_sha512_must_match_with_valid_sha256(self):
+        self.lock["binary_sha512"][self.platform] = "0" * 128
+        with self.assertRaisesRegex(ValueError, "artifact SHA-512 mismatch"):
+            self.verify()
+
     def test_both_required_workloads_must_be_present(self):
         self.manifest["oci_images"].pop()
         with self.assertRaisesRegex(ValueError, "Node and Python workloads"):
@@ -674,7 +702,7 @@ class RunnerQualification(unittest.TestCase):
 
         with patch.object(images, "docker", side_effect=docker), \
              patch.object(images, "stopped_container", side_effect=stopped), \
-             patch.object(images, "read_file", side_effect=lambda arch, *_: (arch, b"")):
+             patch.object(images, "read_file", side_effect=lambda arch, *_, **kwargs: (arch, arch.encode())):
             return images.qualify(images.RUNNER + "@sha256:" + "a" * 64)
 
     def test_alternate_entrypoint_or_default_arguments_refused(self):
@@ -706,8 +734,9 @@ class RunnerQualification(unittest.TestCase):
 
     def test_both_binaries_checked(self):
         profiles = dict.fromkeys(("linux/amd64", "linux/arm64"), images.PROFILE)
-        self.assertEqual(self.run_check(["amd64", "arm64"], profiles)["binary_sha256"],
-                         {"amd64": "amd64", "arm64": "arm64"})
+        result = self.run_check(["amd64", "arm64"], profiles)
+        self.assertEqual(result["binary_sha256"], {"amd64": "amd64", "arm64": "arm64"})
+        self.assertEqual(result["binary_sha512"], {arch: hashlib.sha512(arch.encode()).hexdigest() for arch in ("amd64", "arm64")})
 
     def test_ambiguous_platform_rejected(self):
         with self.assertRaisesRegex(ValueError, "ambiguous"):
