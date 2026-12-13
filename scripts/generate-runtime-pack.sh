@@ -117,7 +117,6 @@ while (($# > 0)); do
 done
 
 require_command jq
-require_command realpath
 require_command jsonschema
 
 [[ -n $output ]] || die '--output is required'
@@ -131,8 +130,7 @@ require_command jsonschema
 [[ $tool_image =~ ^.+@sha256:[a-f0-9]{64}$ ]] || die '--tool-image must be an immutable OCI digest reference'
 
 build_root=$(ensure_build_root)
-build_root=$(realpath -m -- "$build_root")
-output=$(realpath -m -- "$output")
+output=$(canonical_path "$output")
 case "$output/" in
   "$build_root/"*) ;;
   *) die '--output must be beneath MITOSU_BUILD_ROOT' ;;

@@ -99,7 +99,6 @@ while (($# > 0)); do
 done
 
 require_command jq
-require_command realpath
 require_command jsonschema
 
 [[ -n $output ]] || die '--output is required'
@@ -119,8 +118,7 @@ jq -e 'type == "array" and length <= 32' "$oci_images_file" >/dev/null ||
   die '--oci-images must contain a JSON array with at most 32 entries'
 
 build_root=$(ensure_build_root)
-build_root=$(realpath -m -- "$build_root")
-output=$(realpath -m -- "$output")
+output=$(canonical_path "$output")
 case "$output/" in
   "$build_root/"*) ;;
   *) die '--output must be beneath MITOSU_BUILD_ROOT' ;;
