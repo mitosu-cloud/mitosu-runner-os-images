@@ -20,29 +20,38 @@ pass() {
   printf 'ok - %s\n' "$1"
 }
 
-python3 - "$REPOSITORY_ROOT/scripts/build-macos-openshell-driver.py" <<'PY'
+python3 - "$REPOSITORY_ROOT/scripts/build-openshell-driver.py" <<'PY'
 import runpy
 import struct
 import sys
 
-check_guest = runpy.run_path(sys.argv[1])['check_guest']
-guest = bytearray(64 + 56)
-guest[:7] = b'\x7fELF\x02\x01\x01'
-struct.pack_into('<HH', guest, 16, 2, 183)
-struct.pack_into('<Q14xHH', guest, 32, 64, 56, 1)
-struct.pack_into('<I', guest, 64, 1)
-check_guest(guest, 'VM fixture')
-for field, offset, value in (('<H', 18, 62), ('<I', 64, 3), ('<H', 56, 2)):
-    invalid = bytearray(guest)
-    struct.pack_into(field, invalid, offset, value)
-    try:
-        check_guest(invalid, 'VM fixture')
-    except ValueError:
-        pass
-    else:
-        raise AssertionError('macOS driver producer accepted an incompatible Linux payload')
+from unittest import TestCase
+
+check_elf = runpy.run_path(sys.argv[1])['check_linux_elf']
+assertions = TestCase()
+for architecture, machine, foreign in [('x86_64', 62, 183), ('aarch64', 183, 62)]:
+    guest = bytearray(64 + 2 * 56 + 32)
+    guest[:7] = b'\x7fELF\x02\x01\x01'
+    struct.pack_into('<HH', guest, 16, 2, machine)
+    struct.pack_into('<Q14xHH', guest, 32, 64, 56, 2)
+    struct.pack_into('<I', guest, 64, 1)
+    check_elf(guest, 'VM fixture', architecture, static=True)
+    for field, offset, value in (('<H', 18, foreign), ('<I', 120, 3), ('<H', 56, 9)):
+        invalid = bytearray(guest)
+        struct.pack_into(field, invalid, offset, value)
+        with assertions.assertRaises(ValueError):
+            check_elf(invalid, 'VM fixture', architecture, static=True)
+    struct.pack_into('<I4xQ16xQ', guest, 120, 2, 176, 32)
+    check_elf(guest, 'static PIE fixture', architecture, static=True)
+    struct.pack_into('<q', guest, 176, 1)
+    with assertions.assertRaisesRegex(ValueError, 'statically linked'):
+        check_elf(guest, 'shared dependency fixture', architecture, static=True)
+    with assertions.assertRaises(ValueError):
+        check_elf(guest, 'libkrun fixture', architecture, shared=True)
+    struct.pack_into('<H', guest, 16, 3)
+    check_elf(guest, 'libkrun fixture', architecture, shared=True)
 PY
-pass 'macOS driver producer requires complete static ARM64 Linux guest executables'
+pass 'driver producer validates native Linux inputs and requires static guests on both architectures'
 
 python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import plistlib

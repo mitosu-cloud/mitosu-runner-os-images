@@ -90,24 +90,30 @@ commit. The supervisor must also contain the driver's
 `--parent-liveness-stdin` contract. Reused or merely asserted embedded bytes are
 rejected before the signing key is injected.
 
-On Apple Silicon, use the signed libkrun libraries from the native producer
-and the reviewed native `umoci` binary. Set `MITOSU_MACOS_APPLICATION_IDENTITY`
-to the Tlaloc Developer ID Application identity. Use the OpenShell checkout's
-pinned Rust toolchain, Zig and `cargo-zigbuild`, with `zstd` on `PATH`.
+Build on native Apple Silicon or Linux AMD64 or ARM64. Use the OpenShell
+checkout's pinned Rust toolchain, Zig and `cargo-zigbuild`, with `zstd` on
+`PATH`. Supply a reviewed static Linux `umoci` for the guest and the reviewed libkrun
+libraries for the OpenShell driver. On macOS, use signed `libkrun.dylib` and
+`libkrunfw.5.dylib` from the native producer and set
+`MITOSU_MACOS_APPLICATION_IDENTITY` to the Tlaloc Developer ID Application
+identity. On Linux, supply `libkrun.so` and `libkrunfw.so.5` for the native
+architecture. The separate VM host can have its own library build and binding.
 
 ```sh
-python3 scripts/build-macos-openshell-driver.py \
+python3 scripts/build-openshell-driver.py \
   --openshell-source "$OPENSHELL_CHECKOUT" \
-  --libraries "$SIGNED_LIBKRUN_DIRECTORY" \
+  --libraries "$DRIVER_LIBKRUN_DIRECTORY" \
   --umoci "$UMOCI_BINARY" \
   --output "$DRIVER_OUTPUT"
 ```
 
 The producer checks out the commit from `locks/openshell.json` in a temporary
-directory with a fresh Cargo target directory. It checks the locked Cargo
-dependencies for macOS and ARM64 Linux first. It runs the locked source's
-supervisor bundle script, signs the Mac supervisor before embedding it,
-signs the driver, and checks the six embedded payloads. Supply the resulting
+directory with a fresh Cargo target directory. It fetches the locked
+dependencies for the native host and the matching Linux musl guest, then
+builds them offline using the locked source's supervisor bundle script.
+Both guest binaries must be static. On Apple Silicon, the producer signs
+the supervisor before embedding it and signs the final driver. It checks
+all six embedded payloads on both platforms. Supply the resulting
 `openshell-driver-vm` and `openshell-driver-vm-provenance.json` as the
 `openshell_driver_vm` and `openshell_driver_vm_provenance` pack artifacts.
 The subsequent protected workflow still checks the reviewed OCI references
