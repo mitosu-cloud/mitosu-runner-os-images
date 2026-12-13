@@ -106,7 +106,16 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           sudo apt-get update
-          sudo apt-get install --yes e2fsprogs jq python3-jsonschema shellcheck zstd
+          sudo apt-get install --yes build-essential ca-certificates curl e2fsprogs jq perl python3-jsonschema shellcheck zstd
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+
+      - name: Check the reviewed source
+        run: |
           make test
           make lint
 
@@ -198,7 +207,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ inputs.source_sha }}"
           sudo apt-get update
-          packages=(acl ca-certificates curl e2fsprogs jq python3-jsonschema zstd)
+          packages=(acl build-essential ca-certificates curl e2fsprogs jq perl python3-jsonschema zstd)
           if ! command -v docker >/dev/null 2>&1; then
             packages+=(docker.io)
           fi
@@ -207,6 +216,12 @@ jobs:
           test -S /var/run/docker.sock
           sudo setfacl -m "u:$(id -un):rw" /var/run/docker.sock
           docker version
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
 
       - name: Install pinned GitHub CLI
         run: |
@@ -417,6 +432,21 @@ jobs:
           ref: ${{ inputs.source_sha }}
           persist-credentials: false
 
+      - name: Verify source and install validation tools
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential ca-certificates curl jq perl python3-jsonschema zstd
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+
       - name: Reverify signed release bytes
         id: verified
         env:
@@ -432,10 +462,6 @@ jobs:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
         run: |
-          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            ca-certificates curl jq python3-jsonschema zstd
           staging=$(mktemp -d -- "$RUNNER_TEMP/verified-runtime-release.XXXXXXXX")
           staging=$(realpath -e -- "$staging")
           pack="$staging/pack"

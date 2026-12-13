@@ -188,7 +188,9 @@ workflow checks that setting before it accepts a candidate. Provision both signi
   persistent Ed25519 private key in PEM form.
 - environment secret `MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM`, containing the independently generated ML-DSA-87 private key in PEM form.
 
-The signing and publication hosts require OpenSSL with ML-DSA-87 support. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` in both jobs to the base64-encoded DER SubjectPublicKeyInfo of the approved ML-DSA-87 public key. Provision that public key in the consuming daemon build.
+The Linux validation, signing and publication jobs build the same checksum-pinned
+OpenSSL release as repository CI in their private runner directories. Each job
+checks that its executable can sign and verify with ML-DSA-87 before use. Set `MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64` in both jobs to the base64-encoded DER SubjectPublicKeyInfo of the approved ML-DSA-87 public key. Provision that public key in the consuming daemon build.
 
 The raw 32-byte Ed25519 public key is checked in as 64 lowercase
 hexadecimal characters at `release/runtime-pack-ed25519-public-key.hex`. Changing

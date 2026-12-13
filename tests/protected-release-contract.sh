@@ -761,6 +761,19 @@ pass 'Pages staging preserves prior signed packs beside the current release'
 
 workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
 awk '
+  /^  [a-z-]+:$/ { job = $1; sub(/:$/, "", job) }
+  /scripts\/install-pinned-openssl.sh / { openssl[job] = NR }
+  /^[[:space:]]+make test$/ { validation = openssl["validate-candidate"] > 0 && job == "validate-candidate" }
+  /name: Verify independent approval before signing/ {
+    signing = openssl["sign-runtime-pack"] > 0 && job == "sign-runtime-pack"
+  }
+  /name: Reverify signed release bytes/ {
+    publication = openssl["publish-release"] > 0 && job == "publish-release"
+  }
+  END { exit !(validation && signing && publication) }
+' "$workflow" || fail 'protected Linux jobs must install pinned OpenSSL before checking release proofs'
+pass 'protected Linux jobs share the pinned OpenSSL installer'
+awk '
   /runner-lock-proof.sh verify/ && !signing { runner_lock = NR }
   /verify-linux-rootfs/ && /--runner-lock "\$runner_lock"/ { linux_disks = NR }
   /verify-runtime-image-provenance.sh/ { provenance = NR }
