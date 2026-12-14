@@ -53,6 +53,8 @@ def load_manifest(path):
     try:
         Draft7Validator(schema).validate(manifest)
     except ValidationError as error:
+        if list(error.absolute_path) == ["schema_version"]:
+            fail("runtime-pack manifest requires schema version 4")
         fail(f"invalid runtime-pack manifest schema: {error.message}")
     return manifest
 
@@ -71,27 +73,28 @@ def paths_valid(paths):
 
 def verify_stream(stream, artifact, label):
     sha256 = hashlib.sha256()
-    sha512 = hashlib.sha512() if "sha512" in artifact else None
+    sha512 = hashlib.sha512()
     size = 0
     while chunk := stream.read(128 * 1024):
         size += len(chunk)
         if size > artifact["size"]:
             fail(f"{label} exceeds declared size")
         sha256.update(chunk)
-        if sha512 is not None:
-            sha512.update(chunk)
+        sha512.update(chunk)
     if size != artifact["size"]:
         fail(f"{label} size mismatch")
     if sha256.hexdigest() != artifact["sha256"]:
         fail(f"{label} SHA-256 mismatch")
-    if sha512 is not None and sha512.hexdigest() != artifact["sha512"]:
+    if sha512.hexdigest() != artifact["sha512"]:
         fail(f"{label} SHA-512 mismatch")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
-    parser.add_argument("--signed", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--signed", action="store_true")
+    mode.add_argument("--manifest-only", action="store_true")
     parser.add_argument("--manifest-snapshot", type=Path)
     args = parser.parse_args()
     manifest_path = args.manifest_snapshot or (args.pack / "manifest.json")
@@ -123,8 +126,11 @@ def main():
             fail("duplicate attested image and guest target")
         identities.add(identity)
 
-    if manifest["schema_version"] >= 3 and len(image_names & control_images) == 1:
+    if len(image_names & control_images) == 1:
         fail("OpenShell runtime images must be supplied together")
+
+    if args.manifest_only:
+        return
 
     expected = {"manifest.json"}
     if args.signed:

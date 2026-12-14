@@ -164,7 +164,7 @@ if [[ -n $approved_manifest_sha512 ]]; then
     die 'manifest does not match the approved SHA-512 digest'
 fi
 if [[ $manifest_only == true ]]; then
-  validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$manifest"
+  python3 "$SCRIPT_DIR/verify-runtime-pack-files.py" "$staging" --manifest-only
 else
   "$SCRIPT_DIR/verify-runtime-pack-candidate.sh" --pack-dir "$pack_dir" \
     --manifest-snapshot "$manifest" >/dev/null

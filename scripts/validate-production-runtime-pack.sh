@@ -45,8 +45,6 @@ case "$target_os" in linux|macos) ;; *) die 'unsupported production target OS' ;
 [[ $(jq -er '.target_os' "$manifest") == "$target_os" ]] ||
   die 'candidate platform differs from the requested release target'
 
-[[ $(jq -er '.schema_version' "$manifest") == 4 ]] ||
-  die 'production OpenShell runtime packs must use schema version 4'
 if [[ $github_release == true ]]; then
   jq -e 'all(.artifacts[];
     .transport.compression == "zstd" and (.transport.path | contains("/") | not)

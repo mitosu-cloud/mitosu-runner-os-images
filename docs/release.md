@@ -49,8 +49,10 @@ Linux AMD64. Both jobs require approval in the protected release environment.
 The runtime-pack scripts implement the byte-level contract consumed by
 `mitosuagent`:
 
-- `manifest.json` is validated against
-  `schemas/runtime-pack.schema.json` before signing;
+- Both signing modes validate the exact `manifest.json` bytes against the
+  schema-4 contract in `schemas/runtime-pack.schema.json`. The verifier
+  rejects duplicate fields and requires SHA-512 alongside SHA-256 for each
+  artifact and its optional compressed transport.
 - `manifest.ml-dsa-87.sig` is a 4,627-byte ML-DSA-87 signature over
   `mitosu-runtime-pack-manifest-v1`, a zero byte, and the exact manifest bytes.
 - `manifest.sig` is the lowercase-hex Ed25519 signature over the exact

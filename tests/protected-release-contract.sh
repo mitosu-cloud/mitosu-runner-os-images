@@ -372,7 +372,7 @@ if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$legacy_
     >"$staging/legacy.log" 2>&1; then
   fail 'production validator accepted a SHA-256-only runtime pack'
 fi
-grep -Fq 'must use schema version 4' "$staging/legacy.log" ||
+grep -Fq 'runtime-pack manifest requires schema version 4' "$staging/legacy.log" ||
   fail 'older pack was rejected for an unrelated reason'
 pass 'protected production release requires SHA-512 artifact commitments'
 

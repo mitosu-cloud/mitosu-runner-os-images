@@ -174,6 +174,44 @@ grep -Fq 'duplicate manifest field' "$staging/ambiguous-signing.log" || \
    ! -e $ambiguous_pack.signing-lock ]] || fail 'ambiguous manifest left partial signatures or a lock'
 pass 'candidate validation and signing refuse ambiguous or oversized manifest bytes'
 
+previous_pack="$staging/previous-schema"
+cp -a -- "$pq_pack" "$previous_pack"
+jq '.schema_version = 3' "$pq_pack/manifest.json" > "$staging/previous-manifest.json"
+install -m 0444 -- "$staging/previous-manifest.json" "$previous_pack/manifest.json"
+for input_pack in "$previous_pack" "$ambiguous_pack"; do
+  signing_attempt="$staging/manifest-only-signing-attempt"
+  approval=$(openssl dgst -sha512 -r "$input_pack/manifest.json")
+  if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+    check_signing_attempt "$signing_attempt" "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
+    --manifest-only --pack-dir "$input_pack" --private-key "$staging/signing-key.pem" \
+    --ml-dsa-87-private-key "$staging/pq.pem" --approved-manifest-sha512 "${approval%% *}" \
+    --source 'https://downloads.example/mitosu/qualified-runtime/' \
+    >"$staging/manifest-only.log" 2>&1; then
+    fail 'manifest-only signer accepted an unsupported or ambiguous manifest'
+  fi
+  [[ ! -e $signing_attempt && ! -e $input_pack/manifest.sig && ! -e $input_pack.signing-lock ]] ||
+    fail 'manifest-only signer attempted to sign invalid input or left a lock'
+  if [[ $input_pack == "$previous_pack" ]]; then
+    grep -Fq 'runtime-pack manifest requires schema version 4' "$staging/manifest-only.log" ||
+      fail 'manifest-only signer rejected the previous schema for the wrong reason'
+  else
+    grep -Fq 'duplicate manifest field' "$staging/manifest-only.log" ||
+      fail 'manifest-only signer rejected the ambiguous manifest for the wrong reason'
+  fi
+done
+if MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
+  check_signing_attempt "$staging/previous-schema-signing-attempt" "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" \
+  --pack-dir "$previous_pack" --private-key "$staging/signing-key.pem" \
+  --ml-dsa-87-private-key "$staging/pq.pem" --source "$previous_pack" \
+  >"$staging/previous-schema.log" 2>&1; then
+  fail 'signer accepted a runtime pack before schema version 4'
+fi
+grep -Fq 'runtime-pack manifest requires schema version 4' "$staging/previous-schema.log" ||
+  fail 'signer rejected the previous schema for the wrong reason'
+[[ ! -e $staging/previous-schema-signing-attempt && ! -e $previous_pack/manifest.sig && ! -e $previous_pack.signing-lock ]] ||
+  fail 'signer attempted to sign a previous schema or left a lock'
+pass 'both signing modes require schema version 4 and manifest-only signing rejects duplicate fields'
+
 MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$staging/pq.der" \
   "${sign_dual[@]}" >/dev/null
 check_pq=("$REPOSITORY_ROOT/scripts/verify-runtime-pack.sh" --pack-dir "$pq_pack" --ml-dsa-87-public-key "$staging/pq.der")
