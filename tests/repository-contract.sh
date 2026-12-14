@@ -178,3 +178,5 @@ fi
 pass 'pending locks cannot be used as build inputs'
 
 python3 "$REPOSITORY_ROOT/tests/runner-transport-contract.py"
+
+python3 "$REPOSITORY_ROOT/tests/native-workload-release-contract.py"

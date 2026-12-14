@@ -16,6 +16,16 @@ Dispatch candidate staging and workload publication from the revision being
 reviewed. Their `source_sha` inputs must match the workflow commit. Both
 workflows check this before checkout and use that commit for release tooling.
 
+For workload publication, select `amd64`, `arm64`, or `both`. Each native
+GitHub-hosted build exercises the selected image offline and stages an OCI archive
+with its source, platform, and the packaged runner's SHA-256 and SHA-512. Select
+`verify_only` to exercise the build and save its evidence with read-only
+permissions. The protected publisher authenticates the independently signed
+ML-DSA-87 runner lock, checks every staged image and receipt, then publishes the
+validated manifests by digest. A two-platform release indexes the exact tested
+manifests. The publisher checks existing release tags for conflicts and reads
+back every published digest before issuing the attested release report.
+
 Tags are discovery aliases only. Runtime packs and handoff reports use immutable
 OCI digests. A fork can publish images and keyless provenance under its own
 identity but cannot issue an official Mitosu runtime-pack signature.

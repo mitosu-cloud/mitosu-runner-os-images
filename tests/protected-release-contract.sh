@@ -1189,6 +1189,29 @@ for source_workflow in "$stage_workflow" "$publish_workflow"; do
 done
 pass 'candidate staging and workload publication bind the source before checkout'
 awk '
+  /^  build:/ { build = NR }
+  /^  publish:/ { publish = NR }
+  /environment: runtime-release/ { environment = NR; environments++ }
+  /packages: write/ { credentials = NR; writers++ }
+  /name: Authenticate the independently approved runner lock/ { approval = NR }
+  /name: Verify every native image before publication/ { verification = NR }
+  /name: Publish verified manifests and read back immutable digests/ { upload = NR }
+  END {
+    exit !(build && build < publish && publish < environment && environment < credentials &&
+      credentials < approval && approval < verification && verification < upload &&
+      environments == 1 && writers == 1)
+  }
+' "$publish_workflow" || fail 'native workload build and verification must precede protected publication'
+# Match the GitHub expression and shell variable literally.
+# shellcheck disable=SC2016
+{
+  grep -Fq 'if: ${{ !inputs.verify_only }}' "$publish_workflow" ||
+    fail 'verification-only workload runs must skip protected publication'
+  grep -Fq './scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock"' "$publish_workflow" ||
+    fail 'protected workload publication must authenticate its runner lock'
+}
+pass 'native workload archives are checked before publication credentials are used'
+awk '
   /^      - name:/ { download = ($0 == "      - name: Download and validate candidate") }
   /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
   END { if (total != 1 || scoped != 1) exit 1 }
