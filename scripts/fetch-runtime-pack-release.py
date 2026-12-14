@@ -2,7 +2,6 @@
 """Fetch immutable GitHub Release assets and compare every byte to a signed pack."""
 
 import argparse
-import hashlib
 from pathlib import Path
 import re
 from urllib.error import HTTPError
@@ -52,25 +51,16 @@ def main():
     for expected in sorted(args.expected_pack.iterdir()):
         if not expected.is_file() or expected.is_symlink():
             raise SystemExit("error: GitHub Release pack must contain only flat regular files")
-        expected_size = expected.stat().st_size
-        digest = hashlib.sha256()
-        with expected.open("rb") as source:
-            while chunk := source.read(128 * 1024):
-                digest.update(chunk)
         opener = build_opener(GitHubAssetRedirects())
         request = Request(urljoin(args.base_url, expected.name), headers={"Accept-Encoding": "identity"})
-        actual = hashlib.sha256()
-        size = 0
-        with opener.open(request, timeout=60) as response:
+        with expected.open("rb") as source, opener.open(request, timeout=60) as response:
             if response.status != 200:
                 raise SystemExit("error: GitHub Release asset returned an unexpected HTTP status")
             while chunk := response.read(128 * 1024):
-                size += len(chunk)
-                if size > expected_size:
-                    raise SystemExit("error: GitHub Release asset exceeds signed file size")
-                actual.update(chunk)
-        if size != expected_size or actual.digest() != digest.digest():
-            raise SystemExit(f"error: published GitHub Release asset changed: {expected.name}")
+                if source.read(len(chunk)) != chunk:
+                    raise SystemExit(f"error: published GitHub Release asset changed: {expected.name}")
+            if source.read(1):
+                raise SystemExit(f"error: published GitHub Release asset ended early: {expected.name}")
     print("verified public GitHub Release asset bytes")
 
 

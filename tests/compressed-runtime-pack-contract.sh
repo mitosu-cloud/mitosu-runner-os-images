@@ -124,8 +124,11 @@ printf 'ok - signed verification gates decompression on both manifest signatures
 
 python3 - "$REPOSITORY_ROOT" <<'PY'
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
 spec = importlib.util.spec_from_file_location('release_fetch', Path(sys.argv[1]) / 'scripts/fetch-runtime-pack-release.py')
@@ -142,5 +145,29 @@ for _ in range(3): handler.redirect_request(request, None, 302, '', {}, 'https:/
 try: handler.redirect_request(request, None, 302, '', {}, 'https://objects.githubusercontent.com/file')
 except HTTPError: pass
 else: raise AssertionError('redirect loop was not bounded')
+
+with TemporaryDirectory() as directory:
+    expected = b'a' * (128 * 1024) + b'last block'
+    (Path(directory) / 'fixture.bin').write_bytes(expected)
+    arguments = ['fetch-runtime-pack-release.py', '--expected-pack', directory, '--base-url',
+                 'https://github.com/o/r/releases/download/tag/']
+    for body, diagnostic in (
+        (expected, None),
+        (expected[:-1] + b'X', 'asset changed'),
+        (expected[:-1], 'asset ended early'),
+        (expected + b'X', 'asset changed'),
+    ):
+        response = BytesIO(body)
+        response.status = 200
+        with (patch.object(sys, 'argv', arguments), patch.object(module, 'build_opener') as opener,
+              patch('hashlib.sha256', side_effect=AssertionError('public readback used SHA-256'))):
+            opener.return_value.open.return_value = response
+            try:
+                module.main()
+            except SystemExit as error:
+                assert diagnostic is not None and diagnostic in str(error), error
+            else:
+                assert diagnostic is None, diagnostic
 PY
 printf 'ok - public delivery rejects redirect escapes, mutable aliases and redirect loops\n'
+printf 'ok - public delivery compares exact bytes through the final chunk\n'

@@ -9,26 +9,30 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
 
-if (($# == 3)) && [[ $1 == --verify ]]; then
+if (($# == 4)) && [[ $1 == --verify ]]; then
   verify_only=true
   release_dir=${2%/}
-  checksum_digest=$3
-elif (($# == 4)); then
+  checksum_inventory=$3
+  checksum_digest=$4
+elif (($# == 5)); then
   verify_only=false
   repository=$1
   release_id=$2
   release_dir=${3%/}
-  checksum_digest=$4
+  checksum_inventory=$4
+  checksum_digest=$5
 else
-  die 'usage: upload-runtime-pack-release.sh [--verify | OWNER/REPOSITORY RELEASE-ID] RELEASE-DIRECTORY CHECKSUMS-SHA256'
+  die 'usage: upload-runtime-pack-release.sh [--verify | OWNER/REPOSITORY RELEASE-ID] RELEASE-DIRECTORY SHA512-INVENTORY INVENTORY-SHA512'
 fi
 
 require_command realpath
+require_command python3
 [[ $release_dir == /* && -d $release_dir && ! -L $release_dir ]] ||
   die 'release directory must be an absolute, non-symlink directory'
 test "$(realpath -e -- "$release_dir")" = "$release_dir" ||
   die 'release directory must use its canonical path'
-[[ $checksum_digest =~ ^[a-f0-9]{64}$ ]] || die 'invalid approved SHA256SUMS digest'
+[[ $checksum_digest =~ ^[a-f0-9]{128}$ ]] || die 'invalid approved inventory SHA-512 digest'
+[[ -f $checksum_inventory && ! -L $checksum_inventory ]] || die 'unsafe SHA-512 inventory'
 
 staging=$(mktemp -d -- /tmp/mitosu-release-upload.XXXXXXXX)
 cleanup() {
@@ -45,21 +49,29 @@ for asset in "${assets[@]}"; do
   [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,191}$ ]] || die "unsafe release asset name: $name"
 done
 
-checksums="$staging/SHA256SUMS"
-cp -P -- "$release_dir/SHA256SUMS" "$checksums"
-[[ -f $checksums && ! -L $checksums ]] || die 'unsafe SHA256SUMS'
-[[ $(sha256_file "$checksums") == "$checksum_digest" ]] ||
-  die 'SHA256SUMS differs from the approved digest'
+approved="$staging/approved-checksums"
+cp -P -- "$checksum_inventory" "$approved"
+[[ -f $approved && ! -L $approved ]] || die 'unsafe SHA-512 inventory'
+digests=$(runtime_artifact_digests "$approved")
+IFS=$'\t' read -r _ inventory_sha512 <<< "$digests"
+[[ $inventory_sha512 == "$checksum_digest" ]] ||
+  die 'SHA-512 inventory differs from the approved digest'
+sha256_receipts="$staging/receipt-checksums"
+: > "$sha256_receipts"
 {
   for asset in "${assets[@]}"; do
     name=${asset##*/}
-    [[ $name == SHA256SUMS ]] && continue
-    digest=$(sha256_file "$asset") || die "could not hash release asset: $name"
-    printf '%s  %s\n' "$digest" "$name"
+    digests=$(runtime_artifact_digests "$asset") || die "could not hash release asset: $name"
+    IFS=$'\t' read -r asset_sha256 asset_sha512 <<< "$digests"
+    printf '%s  %s\n' "$asset_sha256" "$name" >> "$sha256_receipts"
+    printf '%s  %s\n' "$asset_sha512" "$name"
   done
 } > "$staging/actual-checksums"
-cmp -s -- "$staging/actual-checksums" "$checksums" ||
-  die 'release assets differ from the approved checksum inventory'
+cmp -s -- "$staging/actual-checksums" "$approved" ||
+  die 'release assets differ from the approved SHA-512 inventory'
+awk '$2 != "SHA256SUMS"' "$sha256_receipts" > "$staging/actual-sha256sums"
+cmp -s -- "$staging/actual-sha256sums" "$release_dir/SHA256SUMS" ||
+  die 'release SHA256SUMS differs from the verified assets'
 if [[ $verify_only == true ]]; then
   exit 0
 fi
@@ -86,13 +98,9 @@ test "$existing_count" -eq 0 || die 'release must not contain assets before uplo
 for asset in "${assets[@]}"; do
   [[ -f $asset && ! -L $asset ]] || die "unsafe release asset: $asset"
   name=${asset##*/}
-  if [[ $name == SHA256SUMS ]]; then
-    expected_digest="sha256:$checksum_digest"
-  else
-    digest=$(awk -v asset_name="$name" '$2 == asset_name { print $1 }' "$checksums")
-    [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "missing approved checksum for $name"
-    expected_digest="sha256:$digest"
-  fi
+  digest=$(awk -v asset_name="$name" '$2 == asset_name { print $1 }' "$sha256_receipts")
+  [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "missing verified receipt checksum for $name"
+  expected_digest="sha256:$digest"
   expected_size=$(stat -c %s -- "$asset")
   ((expected_size > 0 && expected_size < 2147483648)) ||
     die "release asset has unsafe size: $name"

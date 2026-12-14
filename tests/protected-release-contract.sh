@@ -946,10 +946,11 @@ fi
 grep -Fq 'subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS' "$workflow" ||
   fail 'runtime-pack attestation does not use the verified snapshot'
 awk '
-  /upload-runtime-pack-release.sh --verify "\$draft_assets" "\$CHECKSUMS_SHA256"/ { verified = NR }
+  /sha512sum -- \*/ { inventory = NR }
+  /upload-runtime-pack-release.sh --verify "\$draft_assets" "\$SHA512_INVENTORY" "\$INVENTORY_SHA512"/ { verified = NR }
   /--draft=false/ { publish = NR }
-  END { exit !(verified > 0 && verified < publish) }
-' "$workflow" || fail 'draft publication does not verify the approved checksum inventory'
+  END { exit !(inventory > 0 && inventory < verified && verified < publish) }
+' "$workflow" || fail 'draft publication does not verify the approved SHA-512 inventory'
 
 published="$staging/publish-fixture"
 mkdir -m 0700 "$published"
@@ -964,19 +965,71 @@ write_publish_checksums() {
   ) > "$published/SHA256SUMS"
 }
 write_publish_checksums
-publish_digest=$(sha256_file "$published/SHA256SUMS")
-"$release_uploader" --verify "$published" "$publish_digest"
+publish_inventory="$staging/publish.sha512"
+write_publish_inventory() {
+  (
+    cd "$published"
+    for name in SHA256SUMS manifest.json payload.zst; do
+      digests=$(runtime_artifact_digests "$name")
+      IFS=$'\t' read -r _ asset_sha512 <<< "$digests"
+      printf '%s  %s\n' "$asset_sha512" "$name"
+    done
+  ) > "$publish_inventory"
+}
+write_publish_inventory
+digests=$(runtime_artifact_digests "$publish_inventory")
+IFS=$'\t' read -r _ publish_digest <<< "$digests"
+"$release_uploader" --verify "$published" "$publish_inventory" "$publish_digest"
+if "$release_uploader" --verify "$published" "$(sha256_file "$published/SHA256SUMS")" \
+    >"$staging/sha256-only.log" 2>&1; then
+  fail 'publication accepted a SHA-256-only inventory'
+fi
+grep -Fq 'INVENTORY-SHA512' "$staging/sha256-only.log"
+
+mkdir "$staging/upload-bin"
+cat >"$staging/upload-bin/gh" <<'GH'
+#!/bin/sh
+printf '0\n'
+GH
+cat >"$staging/upload-bin/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+while (($#)); do
+  case $1 in
+    --data-binary) asset=${2#@}; shift ;;
+    --output) response=$2; shift ;;
+  esac
+  shift
+done
+asset_name=${asset##*/}
+sha256=$(sha256sum -- "$asset")
+printf '{"name":"%s","state":"uploaded","size":%s,"digest":"sha256:%s"}\n' \
+  "$asset_name" "$(wc -c < "$asset")" "${sha256%% *}" > "$response"
+CURL
+chmod 0700 "$staging/upload-bin/"*
+PATH="$staging/upload-bin:$PATH" GH_TOKEN=fixture "$release_uploader" \
+  mitosu-cloud/runtime-fixture 1 "$published" "$publish_inventory" "$publish_digest" >"$staging/upload.log"
+test "$(grep -c '^verified .* as sha256:' "$staging/upload.log")" -eq 3
+
 printf 'changed payload\n' > "$published/payload.zst"
-if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-payload.log" 2>&1; then
+if "$release_uploader" --verify "$published" "$publish_inventory" "$publish_digest" \
+    >"$staging/changed-payload.log" 2>&1; then
   fail 'publication accepted changed asset bytes'
 fi
-grep -Fq 'release assets differ from the approved checksum inventory' "$staging/changed-payload.log"
+grep -Fq 'release assets differ from the approved SHA-512 inventory' "$staging/changed-payload.log"
 write_publish_checksums
-if "$release_uploader" --verify "$published" "$publish_digest" >"$staging/changed-checksums.log" 2>&1; then
-  fail 'publication accepted a refreshed checksum list for changed bytes'
+if "$release_uploader" --verify "$published" "$publish_inventory" "$publish_digest" \
+    >"$staging/changed-sha256.log" 2>&1; then
+  fail 'publication accepted a refreshed SHA256SUMS for changed bytes'
 fi
-grep -Fq 'SHA256SUMS differs from the approved digest' "$staging/changed-checksums.log"
-pass 'runtime-pack publication binds the draft inventory and assets to the approved snapshot'
+grep -Fq 'release assets differ from the approved SHA-512 inventory' "$staging/changed-sha256.log"
+write_publish_inventory
+if "$release_uploader" --verify "$published" "$publish_inventory" "$publish_digest" \
+    >"$staging/changed-sha512.log" 2>&1; then
+  fail 'publication accepted a regenerated SHA-512 inventory for changed bytes'
+fi
+grep -Fq 'SHA-512 inventory differs from the approved digest' "$staging/changed-sha512.log"
+pass 'runtime-pack publication binds draft assets with SHA-512 and checks GitHub upload receipts'
 
 grep -Fq 'Remove incomplete draft after publication failure' "$workflow" ||
   fail 'runtime-pack publication does not clean failed draft releases'

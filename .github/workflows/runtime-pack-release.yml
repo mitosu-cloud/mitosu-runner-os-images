@@ -497,11 +497,18 @@ jobs:
             '.source.type == "https" and .source.base_url == $source' \
             "$pack/release-handoff.json" >/dev/null
           install -m 0400 -- "$staging/verified-checksums" "$pack/SHA256SUMS"
-          checksum_hash=$(sha256sum -- "$staging/verified-checksums")
+          sha512_inventory="$staging/verified-sha512"
+          (
+            cd "$pack"
+            export LC_ALL=C
+            sha512sum -- *
+          ) > "$sha512_inventory"
+          chmod a-w -- "$pack/"* "$sha512_inventory"
+          checksum_hash=$(sha512sum -- "$sha512_inventory")
           checksum_hash=${checksum_hash%% *}
-          ./scripts/upload-runtime-pack-release.sh --verify "$pack" "$checksum_hash"
-          chmod a-w -- "$pack/"*
-          printf 'directory=%s\nchecksums_sha256=%s\n' "$pack" "$checksum_hash" >> "$GITHUB_OUTPUT"
+          ./scripts/upload-runtime-pack-release.sh --verify "$pack" "$sha512_inventory" "$checksum_hash"
+          printf 'directory=%s\nsha512_inventory=%s\ninventory_sha512=%s\n' \
+            "$pack" "$sha512_inventory" "$checksum_hash" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned GitHub CLI
         id: gh_cli
@@ -523,9 +530,10 @@ jobs:
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_DIR: ${{ steps.verified.outputs.directory }}
-          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
+          SHA512_INVENTORY: ${{ steps.verified.outputs.sha512_inventory }}
+          INVENTORY_SHA512: ${{ steps.verified.outputs.inventory_sha512 }}
         run: |
-          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             printf 'error: release already exists: %s\n' "$RELEASE_TAG" >&2
             exit 1
@@ -553,13 +561,13 @@ jobs:
           [[ "$release_id" =~ ^[1-9][0-9]{0,19}$ ]]
           printf 'created_release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
           ./scripts/upload-runtime-pack-release.sh \
-            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$CHECKSUMS_SHA256"
+            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
           # Check server-stored bytes before publishing and locking the release.
           draft_assets=$(mktemp -d -- "$RUNNER_TEMP/draft-assets.XXXXXXXX")
           draft_assets=$(realpath -e -- "$draft_assets")
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --dir "$draft_assets"
-          ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$CHECKSUMS_SHA256"
+          ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           test "$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -589,9 +597,10 @@ jobs:
         env:
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
           RELEASE_DIR: ${{ steps.verified.outputs.directory }}
-          CHECKSUMS_SHA256: ${{ steps.verified.outputs.checksums_sha256 }}
+          SHA512_INVENTORY: ${{ steps.verified.outputs.sha512_inventory }}
+          INVENTORY_SHA512: ${{ steps.verified.outputs.inventory_sha512 }}
         run: |
-          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$CHECKSUMS_SHA256"
+          ./scripts/upload-runtime-pack-release.sh --verify "$RELEASE_DIR" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
           python3 ./scripts/fetch-runtime-pack-release.py \
             --base-url "$SOURCE_BASE_URL" --expected-pack "$RELEASE_DIR"
 
