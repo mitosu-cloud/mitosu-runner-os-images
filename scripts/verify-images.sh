@@ -58,13 +58,16 @@ run_podman run --rm --network none --read-only \
   --entrypoint /bin/cat "$image_reference" /usr/share/mitosu/image.json > "$marker_path"
 runner_image=$(jq -r '.runner_source_digest' "$marker_path")
 architecture=$(jq -r '.architecture' "$marker_path")
-runner_architecture=$(run_podman image inspect --format '{{.Architecture}}' "$runner_image")
+runner_details=$(run_podman image inspect --format '{{.Id}} {{.Architecture}}' "$runner_image")
+IFS=' ' read -r runner_id runner_architecture <<< "$runner_details"
 [[ $runner_architecture == "$architecture" ]] || die 'runner source architecture does not match image marker'
+runner_id="sha256:${runner_id#sha256:}"
+[[ $runner_id =~ ^sha256:[0-9a-f]{64}$ ]] || die 'invalid local runner image ID'
 
 final_runner_sha256=$(run_podman run --rm --network none --read-only \
   --entrypoint /usr/bin/sha256sum "$image_reference" /usr/local/bin/mitosurunner | awk '{print $1}')
 source_runner_sha256=$(run_podman run --rm --network none --read-only \
-  --entrypoint /bin/busybox "$runner_image" sha256sum /usr/local/bin/mitosurunner | awk '{print $1}')
+  --entrypoint /bin/busybox "$runner_id" sha256sum /usr/local/bin/mitosurunner | awk '{print $1}')
 [[ $final_runner_sha256 == "$source_runner_sha256" ]] ||
   die 'installed runner does not match the declared source image'
 

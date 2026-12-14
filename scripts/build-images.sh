@@ -261,7 +261,6 @@ fi
 
 build_arguments=(
   --arch "$architecture"
-  --pull=missing
   --file "$containerfile"
   --target "$profile"
   --tag "$image_reference"

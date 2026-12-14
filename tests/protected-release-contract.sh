@@ -1298,15 +1298,16 @@ awk '
   native && !release && /packages: read/ { reader = NR }
   native && !release && /GH_TOKEN:/ { credentials++; scoped += pull_step }
   pull_step && /run_podman pull --authfile/ { pull = NR }
+  pull_step && /run_podman image inspect/ { local_image = NR }
   /name: Build and exercise the locked native image/ { build = NR }
+  /--runner-image.*RUNNER_IMAGE_ID.*--runner-source-digest.*RUNNER_REFERENCE/ { locked_build = NR }
   END {
-    exit !(native && native < reader && reader < pull && pull < build && build < release &&
+    exit !(native && native < reader && reader < pull && pull < local_image &&
+      local_image < build && build < locked_build && locked_build < release &&
       credentials == 1 && scoped == 1)
   }
 ' "$publish_workflow" || fail 'native workload builds need a scoped read-only pull before executing the image build'
-grep -Fq -- '--pull=missing' "$REPOSITORY_ROOT/scripts/build-images.sh" ||
-  fail 'workload builds must use locally staged registry layers when present'
-pass 'native workload builds pre-pull the pinned runner using read-only package access'
+pass 'native workload builds pre-pull the pinned runner and reuse its local platform image'
 awk '
   /^      - name:/ { download = ($0 == "      - name: Download and validate candidate") }
   /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
