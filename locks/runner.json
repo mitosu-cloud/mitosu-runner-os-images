@@ -2,15 +2,15 @@
   "schema_version": 2,
   "status": "locked",
   "repository": "ghcr.io/mitosu-cloud/mitosurunner",
-  "index_digest": "sha256:9985e3d9d93b3a0deab81443dfc7565a084c097f2cd0faccddbdb9b43e7e83f4",
+  "index_digest": "sha256:c29f22d55b51c74ad1ab36185c8eba514d32de87effcf7361d2147d23f270b68",
   "verified_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
   "binary_path": "/usr/local/bin/mitosurunner",
   "binary_sha256": {
-    "amd64": "e83ab6de6d0966bc8e1957f545ca3425af4e3af67f1086d5fd22b92e7b1e0d6c",
-    "arm64": "64b82b2f882bb2ea4f99008113f7da87a960afde27c25b7349d1af8a460a7145"
+    "amd64": "c93aa778e8ae8e19cf1f51bb9acb6f8921281e48d9e40f2d5c2bfe618ae2e88e",
+    "arm64": "63eabfb613f031d25204388870cebc007827c0bc2e4ec8e34c8ed20159e1f028"
   },
   "binary_sha512": {
-    "amd64": "735831f457d588493ca83b5ddc80c86d0668f184684160d215555b15ec5a5afccdf88d8ffea30f61d9b31bac07c80331b90aeb48a14a1beeb026b1e028438058",
-    "arm64": "59aa9ece80bf37e642667fabba7349e3d900ddc91ad13a1fb9ccd44f508e4a6d225317e4574b29bc193850c1559cc552af4c709561915a1301bf7f44b0e455c9"
+    "amd64": "d1b1f8f760e123c3b79d7497545607f956908840ea496c89e6b61f40c923e9b0180196732bd9ba35f5e82bf584609f985c931ff0d88fcc27f088986a9ff7ad8c",
+    "arm64": "dc7954f4638b3d4730338b61662505301125b01a516a2d2e47cfb464626b50c2d0d582ad52f4c5883d5fbfd35c28cefca141d99ec978e68365f22ba4f90458c3"
   }
 }
