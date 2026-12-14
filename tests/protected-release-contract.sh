@@ -1215,8 +1215,41 @@ awk '
 ' "$workflow" || fail 'runtime-pack source validation must use a read-only hosted ARM64 runner'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 1 ]] ||
   fail 'runtime-pack signing must use the dedicated ARM64 release lane'
-[[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]' "$workflow") -eq 1 ]] ||
-  fail 'runtime-pack publication must use the dedicated ARM64 publisher lane'
+# shellcheck disable=SC2016
+grep -Fq 'publisher_labels: ${{ steps.publisher.outputs.labels }}' "$workflow" ||
+  fail 'runtime-pack signing does not expose its publisher selection'
+# shellcheck disable=SC2016
+grep -Fq 'runs-on: ${{ fromJSON(needs.sign-runtime-pack.outputs.publisher_labels) }}' "$workflow" ||
+  fail 'runtime-pack publication does not use the signer-selected runner'
+publisher_selection=$(awk '
+  /^      - name: Select publisher for the signed bundle$/ { selecting=1; next }
+  selecting && /^      - name:/ { exit }
+  selecting && /^        run: \|$/ { reading=1; next }
+  reading && /^          / { print substr($0, 11) }
+' "$workflow")
+test -n "$publisher_selection" || fail 'missing runtime publisher selection'
+publication_root="$staging/publisher-selection"
+mkdir -p -- "$publication_root/release-output"
+select_publisher() {
+  : > "$publication_root/output"
+  MITOSU_BUILD_ROOT="$publication_root" GITHUB_OUTPUT="$publication_root/output" \
+    bash --noprofile --norc -euo pipefail -c "$publisher_selection"
+}
+truncate -s 1073741824 "$publication_root/release-output/asset-a"
+truncate -s 1073741824 "$publication_root/release-output/asset-b"
+select_publisher
+grep -Fxq 'labels=["ubuntu-24.04-arm"]' "$publication_root/output" ||
+  fail 'a 2 GiB signed bundle does not select hosted ARM64'
+truncate -s 1073741825 "$publication_root/release-output/asset-b"
+select_publisher
+grep -Fxq 'labels=["self-hosted","Linux","ARM64","runtime-pack-publish"]' "$publication_root/output" ||
+  fail 'a large signed bundle does not select the dedicated ARM64 publisher'
+truncate -s 2147483648 "$publication_root/release-output/asset-b"
+if select_publisher; then
+  fail 'an asset at the GitHub per-file limit reached runner selection'
+fi
+[[ ! -s $publication_root/output ]] || fail 'invalid asset selected a publisher'
+pass 'runtime publisher selects hosted ARM64 for small signed bundles and preserves large bundle capacity'
 if grep -Fq 'runs-on: [self-hosted, Linux, X64]' "$workflow"; then
   fail 'protected runtime-pack workflow still targets the lossy x86_64 lane'
 fi

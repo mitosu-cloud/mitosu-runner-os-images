@@ -184,6 +184,8 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]
     timeout-minutes: 45
     environment: runtime-release
+    outputs:
+      publisher_labels: ${{ steps.publisher.outputs.labels }}
     permissions:
       actions: read
       contents: write
@@ -384,9 +386,26 @@ jobs:
             export LC_ALL=C
             sha256sum -- * > SHA256SUMS
           )
-          while IFS= read -r -d '' asset; do
-            test "$(stat -c %s "$asset")" -lt 2147483648
-          done < <(find "$release_dir" -maxdepth 1 -type f -print0)
+
+      - name: Select publisher for the signed bundle
+        id: publisher
+        run: |
+          release_dir="$MITOSU_BUILD_ROOT/release-output"
+          bundle_bytes=0
+          for asset in "$release_dir/"*; do
+            [[ -f $asset && ! -L $asset ]]
+            asset_bytes=$(stat -c %s -- "$asset")
+            ((asset_bytes > 0 && asset_bytes < 2147483648))
+            bundle_bytes=$((bundle_bytes + asset_bytes))
+          done
+
+          # Leave room for the Actions download and validation tools on hosted Ubuntu.
+          if ((bundle_bytes <= 2147483648)); then
+            labels='["ubuntu-24.04-arm"]'
+          else
+            labels='["self-hosted","Linux","ARM64","runtime-pack-publish"]'
+          fi
+          printf 'labels=%s\n' "$labels" >> "$GITHUB_OUTPUT"
 
       - name: Upload signed release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -401,7 +420,7 @@ jobs:
     name: Attest, publish, and verify immutable GitHub assets
     needs: [validate-candidate, sign-runtime-pack]
     if: ${{ !cancelled() && needs.validate-candidate.result == 'success' && needs.sign-runtime-pack.result == 'success' }}
-    runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]
+    runs-on: ${{ fromJSON(needs.sign-runtime-pack.outputs.publisher_labels) }}
     # uploads.github.com is substantially slower than Actions artifact storage on
     # the protected publisher path. Preserve the measured low-speed guard below,
     # but allow the reviewed 567 MB bundle to finish at its observed throughput.
@@ -436,9 +455,14 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential ca-certificates curl jq perl python3-jsonschema zstd
+          test "$(uname -m)" = aarch64
+          packages=(build-essential ca-certificates curl jq perl python3-jsonschema zstd)
+          if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
+            ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends "${packages[@]}"
+          else
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          fi
 
       - name: Install pinned ML-DSA-capable OpenSSL
         run: |

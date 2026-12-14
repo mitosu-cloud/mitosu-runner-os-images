@@ -322,14 +322,18 @@ provenance before the signing step receives its private keys. The publisher
 verifies the same approval against the manifest in the signed bundle before
 attesting or uploading it.
 It signs and stages the exact signed manifest, signature, public handoff and
-compressed payloads. The final job authenticates the manifest with both approved
-public keys before validating the file inventory or decompressing artifacts.
+compressed payloads. The signing job uses the dedicated ARM64 release runner.
+The publisher uses GitHub-hosted Ubuntu ARM64 for signed bundles through 2 GiB
+in total. Larger bundles use the dedicated ARM64 publisher. Each asset must
+still fit the GitHub per-file limit. The final job authenticates the manifest
+with both approved public keys before validating the file inventory or
+decompressing artifacts.
 It regenerates `SHA256SUMS` from its private copy for GitHub attestation.
 After signature, approval and inventory verification, it generates a private
 SHA-512 inventory covering every release asset, including `SHA256SUMS`.
 The handoff must name the approved release URL. The publisher checks GitHub's
-SHA-256 upload receipts and verifies the downloaded draft against the approved
-SHA-512 inventory before making the release immutable. It compares each
+SHA-256 upload receipts and streams each authenticated draft asset through
+SHA-512 verification before making the release immutable. It compares each
 anonymous public download directly with the verified bytes using bounded
 HTTPS-only GitHub asset redirects. Only a successful result removes the
 transient signed-output Actions artifact. The publisher refuses existing
