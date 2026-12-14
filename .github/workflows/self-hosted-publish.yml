@@ -97,8 +97,7 @@ jobs:
             amd64:x86_64|arm64:aarch64) ;;
             *) printf 'Expected native linux/%s runner\n' "$TARGET_ARCH" >&2; exit 1 ;;
           esac
-          sudo apt-get update
-          sudo apt-get install --yes e2fsprogs podman python3-jsonschema
+          ./scripts/install-hosted-ubuntu-packages.sh e2fsprogs podman python3-jsonschema
           mkdir -p "$RUNNER_TEMP/bin"
           printf '#!/usr/bin/env bash\nexec sudo -n /usr/bin/podman "$@"\n' > "$RUNNER_TEMP/bin/podman"
           chmod 0755 "$RUNNER_TEMP/bin/podman"
@@ -212,8 +211,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes build-essential python3-jsonschema skopeo
+          ./scripts/install-hosted-ubuntu-packages.sh build-essential python3-jsonschema skopeo
           ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
           printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
           printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"

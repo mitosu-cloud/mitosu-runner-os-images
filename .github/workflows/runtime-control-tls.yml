@@ -6,12 +6,14 @@ on:
       - locks/openshell.json
       - .github/workflows/openshell-control-images.yml
       - .github/workflows/runtime-control-tls.yml
+      - scripts/install-hosted-ubuntu-packages.sh
   push:
     branches: [main]
     paths:
       - locks/openshell.json
       - .github/workflows/openshell-control-images.yml
       - .github/workflows/runtime-control-tls.yml
+      - scripts/install-hosted-ubuntu-packages.sh
   workflow_dispatch:
 
 permissions:
@@ -52,7 +54,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: locks
+          sparse-checkout: |
+            locks
+            scripts
 
       - name: Select the locked source revision
         id: lock
@@ -72,8 +76,7 @@ jobs:
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends binutils build-essential cmake musl-tools pkg-config
+          ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends binutils build-essential cmake musl-tools pkg-config
           rustup toolchain install 1.95.0 --profile minimal
           rustup target add --toolchain 1.95.0 "$GNU_TARGET" "$MUSL_TARGET"
 

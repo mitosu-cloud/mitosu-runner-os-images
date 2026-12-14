@@ -1199,6 +1199,21 @@ for source_workflow in "$stage_workflow" "$publish_workflow" "$runner_promotion"
   done
 done
 pass 'candidate and image publication workflows bind the source before checkout'
+apt_log="$staging/apt-invocations.log"
+cat >"$staging/mock-bin/sudo" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$APT_LOG"
+MOCK
+chmod 0700 "$staging/mock-bin/sudo"
+APT_LOG="$apt_log" PATH="$staging/mock-bin:$PATH" \
+  "$REPOSITORY_ROOT/scripts/install-hosted-ubuntu-packages.sh" --no-install-recommends binutils musl-tools
+apt_source_args='apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-'
+printf '%s\n' "$apt_source_args update" "$apt_source_args install --yes --no-install-recommends binutils musl-tools" \
+  > "$staging/expected-apt-invocations"
+cmp -s "$apt_log" "$staging/expected-apt-invocations" ||
+  fail 'hosted dependency installation must use the Ubuntu distribution sources for both commands'
+pass 'hosted dependency installation scopes both APT calls to Ubuntu distribution sources'
 awk '
   /^      - name:/ { publication = ($0 == "      - name: Publish the approved runner by digest") }
   /^    environment: runtime-release$/ { environment = NR }

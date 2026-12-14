@@ -102,8 +102,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes build-essential ca-certificates curl e2fsprogs jq perl python3-jsonschema shellcheck zstd
+          ./scripts/install-hosted-ubuntu-packages.sh build-essential ca-certificates curl e2fsprogs jq perl python3-jsonschema shellcheck zstd
 
       - name: Install pinned ML-DSA-capable OpenSSL
         run: |

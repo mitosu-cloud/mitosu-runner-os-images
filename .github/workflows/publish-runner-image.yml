@@ -67,8 +67,7 @@ jobs:
       - name: Install pinned release tools
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends build-essential curl jq perl python3-jsonschema skopeo
+          ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends build-essential curl jq perl python3-jsonschema skopeo
           ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
           ./scripts/install-pinned-gh.sh "$RUNNER_TEMP/gh-cli"
           printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" "$RUNNER_TEMP/gh-cli" >> "$GITHUB_PATH"
@@ -127,8 +126,7 @@ jobs:
       - name: Install OCI reader
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq skopeo
+          ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends jq skopeo
 
       - name: Verify both runner platforms with read-only package access
         env:
