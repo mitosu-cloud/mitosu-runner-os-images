@@ -411,16 +411,19 @@ jobs:
       attestations: write
       contents: write
       id-token: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish
-      RELEASE_INPUT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
     steps:
+      - name: Prepare private release staging
+        id: staging
+        run: |
+          temporary_root=$(realpath -e -- "$RUNNER_TEMP")
+          staging=$(mktemp -d -- "$temporary_root/verified-runtime-release.XXXXXXXX")
+          printf 'directory=%s\n' "$staging" >> "$GITHUB_OUTPUT"
+
       - name: Download signed release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ inputs.release_tag }}
-          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-publish/release-output
+          path: ${{ steps.staging.outputs.directory }}/pack
 
       - name: Check out exact source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -457,15 +460,14 @@ jobs:
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+          RELEASE_STAGING: ${{ steps.staging.outputs.directory }}
         run: |
-          staging=$(mktemp -d -- "$RUNNER_TEMP/verified-runtime-release.XXXXXXXX")
-          staging=$(realpath -e -- "$staging")
+          staging="$RELEASE_STAGING"
           pack="$staging/pack"
-          install -d -m 0700 "$pack"
+          [[ -d $pack && ! -L $pack ]]
           shopt -s dotglob nullglob
-          for asset in "$RELEASE_INPUT/"*; do
-            [[ -f $asset && ! -L $asset ]]
-            cp -P -- "$asset" "$pack/"
+          for asset in "$pack/"*; do
+            [[ -f $asset && ! -L $asset && $(stat -c %h -- "$asset") == 1 ]]
           done
           checksum="$staging/downloaded-checksums"
           mv -- "$pack/SHA256SUMS" "$checksum"
@@ -521,6 +523,7 @@ jobs:
       - name: Publish immutable GitHub release
         id: publish
         env:
+          GH_TOKEN: ${{ github.token }}
           ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           SOURCE_BASE_URL: ${{ inputs.source_base_url }}
@@ -538,7 +541,7 @@ jobs:
             printf 'error: tag already exists: %s\n' "$RELEASE_TAG" >&2
             exit 1
           fi
-          notes="$RUNNER_TEMP/runtime-pack-release-notes.md"
+          notes="${RELEASE_DIR%/*}/release-notes.md"
           {
             printf "Signed runtime pack \`%s\`.\n\n" "$RELEASE_TAG"
             printf -- "- Source revision: \`%s\`\n" "$SOURCE_SHA"
@@ -559,22 +562,20 @@ jobs:
           ./scripts/upload-runtime-pack-release.sh \
             "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
           # Check server-stored bytes before publishing and locking the release.
-          draft_assets=$(mktemp -d -- "$RUNNER_TEMP/draft-assets.XXXXXXXX")
-          draft_assets=$(realpath -e -- "$draft_assets")
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --dir "$draft_assets"
-          ./scripts/upload-runtime-pack-release.sh --verify "$draft_assets" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          ./scripts/upload-runtime-pack-release.sh --verify-draft \
+            "$GITHUB_REPOSITORY" "$release_id" "$RELEASE_DIR" "$SHA512_INVENTORY" "$INVENTORY_SHA512"
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false >/dev/null
           test "$(gh release view "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --json isImmutable \
-            --jq .isImmutable)" = true
+            --json databaseId,isImmutable \
+            --jq 'select(.isImmutable) | .databaseId')" = "$release_id"
 
       - name: Remove incomplete draft after publication failure
         if: >-
           ${{ failure() && steps.gh_cli.outcome == 'success' &&
               steps.publish.outcome == 'failure' && steps.publish.outputs.created_release_id != '' }}
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           CREATED_RELEASE_ID: ${{ steps.publish.outputs.created_release_id }}
         run: |
@@ -603,6 +604,7 @@ jobs:
       - name: Remove transient workflow artifacts
         if: success()
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE_ARTIFACT: ${{ needs.validate-candidate.outputs.candidate_artifact }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           RELEASE_TAG: ${{ inputs.release_tag }}
@@ -625,3 +627,12 @@ jobs:
               --paginate \
               --jq '.artifacts[] | [.id, .name] | @tsv'
           )
+
+      - name: Remove private release staging
+        if: ${{ always() && steps.staging.outcome == 'success' }}
+        env:
+          RELEASE_STAGING: ${{ steps.staging.outputs.directory }}
+        run: |
+          temporary_root=$(realpath -e -- "$RUNNER_TEMP")
+          [[ ${RELEASE_STAGING%/*} == "$temporary_root" && ${RELEASE_STAGING##*/} == verified-runtime-release.???????? ]]
+          rm -rf -- "$RELEASE_STAGING"

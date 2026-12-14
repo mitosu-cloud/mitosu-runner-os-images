@@ -9,20 +9,24 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # shellcheck source=scripts/lib/common.sh
 source "$SCRIPT_DIR/lib/common.sh"
 
-if (($# == 4)) && [[ $1 == --verify ]]; then
-  verify_only=true
+mode=upload
+if (( $# )) && [[ $1 == --verify-draft ]]; then
+  mode=verify-draft
+  shift
+fi
+if (($# == 4)) && [[ $1 == --verify && $mode == upload ]]; then
+  mode=verify
   release_dir=${2%/}
   checksum_inventory=$3
   checksum_digest=$4
 elif (($# == 5)); then
-  verify_only=false
   repository=$1
   release_id=$2
   release_dir=${3%/}
   checksum_inventory=$4
   checksum_digest=$5
 else
-  die 'usage: upload-runtime-pack-release.sh [--verify | OWNER/REPOSITORY RELEASE-ID] RELEASE-DIRECTORY SHA512-INVENTORY INVENTORY-SHA512'
+  die 'usage: upload-runtime-pack-release.sh [--verify | [--verify-draft] OWNER/REPOSITORY RELEASE-ID] RELEASE-DIRECTORY SHA512-INVENTORY INVENTORY-SHA512'
 fi
 
 require_command realpath
@@ -72,17 +76,41 @@ cmp -s -- "$staging/actual-checksums" "$approved" ||
 awk '$2 != "SHA256SUMS"' "$sha256_receipts" > "$staging/actual-sha256sums"
 cmp -s -- "$staging/actual-sha256sums" "$release_dir/SHA256SUMS" ||
   die 'release SHA256SUMS differs from the verified assets'
-if [[ $verify_only == true ]]; then
+if [[ $mode == verify ]]; then
   exit 0
 fi
 
 [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die 'invalid GitHub repository'
 [[ $release_id =~ ^[1-9][0-9]{0,19}$ ]] || die 'invalid GitHub release ID'
 [[ -n ${GH_TOKEN:-} && $GH_TOKEN != *$'\n'* ]] || die 'GH_TOKEN is required and must be one line'
-require_command curl
 require_command gh
-require_command jq
+if [[ $mode == verify-draft ]]; then
+  require_command sha512sum
+  listing="repos/$repository/releases/$release_id/assets?per_page=100"
+  list_draft_assets() {
+    gh api --hostname github.com "$listing" --paginate \
+      --jq '.[] | [.id, .name, .state] | @tsv' | sort -t $'\t' -k2,2
+  }
+  draft_assets=$(list_draft_assets)
+  [[ $(cut -f2 <<< "$draft_assets") == "$(printf '%s\n' "${assets[@]##*/}")" ]] ||
+    die 'draft assets differ from the approved inventory'
+  while IFS=$'\t' read -r asset_id name state; do
+    [[ $asset_id =~ ^[1-9][0-9]{0,19}$ && $state == uploaded ]] ||
+      die "draft asset is incomplete or has an invalid ID: $name"
+    expected=$(awk -v asset_name="$name" '$2 == asset_name { print $1 }' "$approved")
+    digest=$(gh api --hostname github.com "repos/$repository/releases/assets/$asset_id" \
+      --header 'Accept: application/octet-stream' --allow-escape-sequences | sha512sum) ||
+      die "could not read back draft asset: $name"
+    [[ ${digest%% *} == "$expected" ]] || die "draft asset SHA-512 mismatch: $name"
+  done <<< "$draft_assets"
+  current_assets=$(list_draft_assets)
+  [[ $current_assets == "$draft_assets" ]] || die 'draft asset inventory changed during verification'
+  printf 'verified draft GitHub Release asset bytes\n'
+  exit 0
+fi
 
+require_command curl
+require_command jq
 curl_config="$staging/curl.conf"
 response="$staging/response.json"
 {

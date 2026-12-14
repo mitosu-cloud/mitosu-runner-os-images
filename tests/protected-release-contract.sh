@@ -992,7 +992,7 @@ grep -Fq 'MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM' "$workflow" ||
   fail 'runtime-pack workflow does not use the protected signing secret'
 grep -Fq 'release/runtime-pack-ed25519-public-key.hex' "$workflow" ||
   fail 'runtime-pack workflow does not compare against the source-controlled public key'
-grep -Fq -- '--json isImmutable' "$workflow" ||
+grep -Fq -- '--json databaseId,isImmutable' "$workflow" ||
   fail 'runtime-pack workflow does not verify its published release is immutable'
 grep -Fq 'needs: [validate-candidate, sign-runtime-pack]' "$workflow" ||
   fail 'release publication is not ordered after validation and protected signing'
@@ -1008,7 +1008,7 @@ awk '
   /^  sign-runtime-pack:/ { sign = NR }
   END { exit !(native > 0 && rootfs > native && sign > rootfs) }
 ' "$workflow" || fail 'protected signing requires inspection of the actual macOS guest filesystems'
-grep -Fq -- '--draft=false' "$workflow" ||
+grep -Fq -- '-F draft=false' "$workflow" ||
   fail 'release is not finalized after draft byte verification'
 grep -Fq 'scripts/fetch-runtime-pack-release.py' "$workflow" ||
   fail 'public GitHub assets are not independently verified'
@@ -1026,9 +1026,10 @@ grep -Fq 'subject-checksums: ${{ steps.verified.outputs.directory }}/SHA256SUMS'
   fail 'runtime-pack attestation does not use the verified snapshot'
 awk '
   /sha512sum -- \*/ { inventory = NR }
-  /upload-runtime-pack-release.sh --verify "\$draft_assets" "\$SHA512_INVENTORY" "\$INVENTORY_SHA512"/ { verified = NR }
-  /--draft=false/ { publish = NR }
-  END { exit !(inventory > 0 && inventory < verified && verified < publish) }
+  /upload-runtime-pack-release.sh --verify-draft/ { verified = NR; getline
+    bound = ($0 ~ /"\$release_id" "\$RELEASE_DIR" "\$SHA512_INVENTORY" "\$INVENTORY_SHA512"/) }
+  /releases\/\$release_id" -F draft=false/ { publish = NR }
+  END { exit !(inventory > 0 && inventory < verified && verified < publish && bound) }
 ' "$workflow" || fail 'draft publication does not verify the approved SHA-512 inventory'
 
 published="$staging/publish-fixture"
@@ -1089,6 +1090,70 @@ chmod 0700 "$staging/upload-bin/"*
 PATH="$staging/upload-bin:$PATH" GH_TOKEN=fixture "$release_uploader" \
   mitosu-cloud/runtime-fixture 1 "$published" "$publish_inventory" "$publish_digest" >"$staging/upload.log"
 test "$(grep -c '^verified .* as sha256:' "$staging/upload.log")" -eq 3
+
+cat >"$staging/upload-bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == api && $2 == --hostname && $3 == github.com ]]
+case $4 in
+  'repos/mitosu-cloud/runtime-fixture/releases/1/assets?per_page=100')
+    [[ $5 == --paginate ]]
+    printf '33\tpayload.zst\t%s\n' "${DRAFT_STATE:-uploaded}"
+    printf '11\tSHA256SUMS\tuploaded\n'
+    if [[ ${DRAFT_CASE:-} != missing ]]; then
+      printf '22\tmanifest.json\tuploaded\n'
+    fi
+    if [[ ${DRAFT_CASE:-} == extra || ( ${DRAFT_CASE:-} == changed && -e $DRAFT_READ ) ]]; then
+      printf '44\textra.zst\tuploaded\n'
+    fi
+    ;;
+  repos/mitosu-cloud/runtime-fixture/releases/assets/*)
+    [[ $5 == --header && $6 == 'Accept: application/octet-stream' && $7 == --allow-escape-sequences ]]
+    touch -- "$DRAFT_READ"
+    case ${4##*/} in
+      11) cat -- "$DRAFT_PACK/SHA256SUMS" ;;
+      22) cat -- "$DRAFT_PACK/manifest.json" ;;
+      33)
+        if [[ ${DRAFT_CASE:-} == corrupt ]]; then
+          printf 'other payload\n'
+        else
+          cat -- "$DRAFT_PACK/payload.zst"
+          [[ ${DRAFT_CASE:-} != interrupted ]]
+        fi
+        ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  *) exit 1 ;;
+esac
+GH
+verify_draft() {
+  env PATH="$staging/upload-bin:$PATH" GH_TOKEN=fixture DRAFT_READ="$staging/draft-read" \
+    DRAFT_PACK="$published" "$release_uploader" --verify-draft \
+    mitosu-cloud/runtime-fixture 1 "$published" "$publish_inventory" "$publish_digest"
+}
+verify_draft >"$staging/draft.log"
+grep -Fq 'verified draft GitHub Release asset bytes' "$staging/draft.log"
+for variant in extra missing corrupt interrupted changed; do
+  rm -f -- "$staging/draft-read"
+  if DRAFT_CASE="$variant" verify_draft >"$staging/draft-$variant.log" 2>&1; then
+    fail "draft verification accepted $variant"
+  fi
+  case $variant in
+    extra|missing)
+      grep -Fq 'draft assets differ from the approved inventory' "$staging/draft-$variant.log"
+      [[ ! -e $staging/draft-read ]]
+      ;;
+    corrupt) grep -Fq 'draft asset SHA-512 mismatch: payload.zst' "$staging/draft-$variant.log" ;;
+    interrupted) grep -Fq 'could not read back draft asset: payload.zst' "$staging/draft-$variant.log" ;;
+    changed) grep -Fq 'draft asset inventory changed during verification' "$staging/draft-$variant.log" ;;
+  esac
+done
+if DRAFT_STATE=starter verify_draft >"$staging/draft-starter.log" 2>&1; then
+  fail 'draft verification accepted an unfinished upload'
+fi
+grep -Fq 'draft asset is incomplete' "$staging/draft-starter.log"
+pass 'draft readback streams approved asset bytes and rejects inventory and transfer failures'
 
 printf 'changed payload\n' > "$published/payload.zst"
 if "$release_uploader" --verify "$published" "$publish_inventory" "$publish_digest" \
