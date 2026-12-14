@@ -830,24 +830,88 @@ fi
 [[ ${FIXTURE_PROVENANCE_ALLOWED:-true} == true ]]
 EOF
 chmod 0700 "$staging/provenance-bin/gh"
+cat >"$staging/provenance-bin/docker" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == buildx && $2 == imagetools && $3 == inspect ]]
+case "$4" in
+  ghcr.io/mitosu-cloud/openshell-supervisor@sha256:*|ghcr.io/mitosu-cloud/openshell-sandbox@sha256:*) ;;
+  *) exit 1 ;;
+esac
+image=${4#ghcr.io/mitosu-cloud/openshell-}
+component=${image%@*}
+amd64="sha256:$(printf '%064d' 2)"
+arm64="sha256:$(printf '%064d' 3)"
+if [[ $5 == --raw ]]; then
+  [[ $# -eq 5 && $4 == *@sha256:"$(printf '%064d' 1)" ]]
+  if [[ ${FIXTURE_CONTROL_LAYOUT:-} == repeated ]]; then arm64=$amd64; fi
+  jq -n --arg amd64 "$amd64" --arg arm64 "$arm64" --arg layout "${FIXTURE_CONTROL_LAYOUT:-}" '
+    {schemaVersion:2, mediaType:"application/vnd.oci.image.index.v1+json",
+     manifests: ([{platform:{os:"linux",architecture:"amd64"}, digest:$amd64},
+                  {platform:{os:"linux",architecture:"arm64"}, digest:$arm64}]
+                | if $layout == "single" then .[:1] else . end
+                | map(. + {mediaType:"application/vnd.oci.image.manifest.v1+json"}))}
+  '
+else
+  [[ $# -eq 6 && $5 == --format && $6 == '{{json .Image}}' ]]
+  case "${4##*@}" in
+    "$amd64") arch=amd64 ;;
+    "$arm64") arch=arm64 ;;
+    *) exit 1 ;;
+  esac
+  revision=$FIXTURE_CONTROL_REVISION
+  if [[ ${FIXTURE_CONTROL_STALE:-} == "$component/$arch" ]]; then
+    revision=2222222222222222222222222222222222222222
+  fi
+  jq -n --arg architecture "$arch" --arg revision "$revision" '
+    {os:"linux", $architecture, config:{Labels:{"org.opencontainers.image.revision":$revision,
+      "org.opencontainers.image.source":"https://github.com/mitosu-cloud/openshell"}}}
+  '
+fi
+EOF
+chmod 0700 "$staging/provenance-bin/docker"
 fixture_provenance_calls="$staging/provenance-calls"
 provenance_manifest="$staging/provenance-fixture/manifest.json"
 digest=$(printf '%064d' 1)
-jq -n --arg digest "$digest" '
-  {oci_images: (["runner-os", "openshell-supervisor", "openshell-sandbox"]
+provenance_revision=$(jq -er '.source_revision' "$REPOSITORY_ROOT/locks/openshell.json")
+jq -n --arg digest "$digest" --arg revision "$provenance_revision" '
+  {openshell_source_revision: $revision, oci_images: (["runner-os", "openshell-supervisor", "openshell-sandbox"]
     | map({reference: ("ghcr.io/mitosu-cloud/" + . + "@sha256:" + $digest)}))}
 ' > "$provenance_manifest"
 run_provenance_fixture() {
   PATH="$staging/provenance-bin:$PATH" FIXTURE_PROVENANCE_CALLS="$fixture_provenance_calls" \
+    FIXTURE_CONTROL_REVISION="$provenance_revision" \
     "$REPOSITORY_ROOT/scripts/verify-runtime-image-provenance.sh" "$staging/provenance-fixture"
 }
 run_provenance_fixture || fail 'approved producer provenance was rejected'
 [[ $(wc -l < "$fixture_provenance_calls") -eq 4 ]] ||
   fail 'producer provenance verification did not check each image and the alternate control workflow'
+for stale in supervisor/amd64 sandbox/arm64; do
+  if FIXTURE_CONTROL_STALE="$stale" run_provenance_fixture >"$staging/provenance.log" 2>&1; then
+    fail "accepted an attested $stale from a different OpenShell revision"
+  fi
+  grep -Fq "linux/${stale#*/} control image does not match the locked OpenShell source" "$staging/provenance.log" ||
+    fail "rejected stale $stale for an unrelated reason"
+done
+for layout in single repeated; do
+  if FIXTURE_CONTROL_LAYOUT="$layout" run_provenance_fixture >"$staging/provenance.log" 2>&1; then
+    fail "accepted an attested control index with $layout architecture digests"
+  fi
+  grep -Fq 'control image index must contain distinct Linux AMD64 and ARM64 manifests' "$staging/provenance.log" ||
+    fail "rejected the $layout control index for an unrelated reason"
+done
+pass 'both attested control images must carry the locked OpenShell revision on both architectures'
 if FIXTURE_PROVENANCE_ALLOWED=false run_provenance_fixture; then
   fail 'runtime image provenance verification tolerated a rejected producer'
 fi
 cp "$provenance_manifest" "$staging/provenance-original.json"
+jq '.openshell_source_revision = "2222222222222222222222222222222222222222"' \
+  "$staging/provenance-original.json" > "$provenance_manifest"
+if run_provenance_fixture >"$staging/provenance.log" 2>&1; then
+  fail 'accepted a control image manifest revision that differs from the source lock'
+fi
+grep -Fq 'control image manifest revision does not match the OpenShell source lock' "$staging/provenance.log" ||
+  fail 'rejected the mismatched source lock for an unrelated reason'
 for image in runner-os openshell-supervisor openshell-sandbox; do
   jq -e --arg image "$image" '
     .oci_images |= map(select(.reference | startswith("ghcr.io/mitosu-cloud/" + $image + "@")))

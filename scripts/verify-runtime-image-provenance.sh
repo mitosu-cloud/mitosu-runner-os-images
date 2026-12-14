@@ -33,13 +33,44 @@ verify_image() {
     --predicate-type https://slsa.dev/provenance/v1
 }
 
+verify_control_image_source() {
+  local reference=$1 revision=$2 index_entries architecture child
+  require_command docker
+  index_entries=$(docker buildx imagetools inspect "$reference" --raw | jq -er '
+    select(.schemaVersion == 2 and (.mediaType == "application/vnd.oci.image.index.v1+json"
+      or .mediaType == "application/vnd.docker.distribution.manifest.list.v2+json"))
+    | .manifests
+    | select(type == "array" and length == 2
+      and (map(.platform.architecture) | sort) == ["amd64", "arm64"]
+      and all(.[]; .platform.os == "linux"
+        and (.mediaType == "application/vnd.oci.image.manifest.v1+json"
+          or .mediaType == "application/vnd.docker.distribution.manifest.v2+json")
+        and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")))
+      and (map(.digest) | unique | length) == 2)
+    | .[] | [.platform.architecture, .digest] | @tsv
+  ') || die 'control image index must contain distinct Linux AMD64 and ARM64 manifests'
+
+  while IFS=$'\t' read -r architecture child; do
+    docker buildx imagetools inspect "${reference%@*}@$child" --format '{{json .Image}}' |
+      jq -e --arg arch "$architecture" --arg revision "$revision" --arg source "https://github.com/$fork_repository" '
+        .os == "linux" and .architecture == $arch
+        and .config.Labels["org.opencontainers.image.source"] == $source
+        and .config.Labels["org.opencontainers.image.revision"] == $revision
+      ' >/dev/null || die "linux/$architecture control image does not match the locked OpenShell source: $reference"
+  done <<< "$index_entries"
+}
+
 while IFS= read -r reference; do
   if [[ $reference =~ ^ghcr\.io/mitosu-cloud/runner-os@sha256:$digest$ ]]; then
     verify_image "$reference" "$image_repository" self-hosted-publish.yml
   elif [[ $reference =~ ^ghcr\.io/mitosu-cloud/openshell-(supervisor|sandbox)@sha256:$digest$ ]]; then
+    revision=$(jq -er --slurpfile lock "$REPOSITORY_ROOT/locks/openshell.json" '
+      .openshell_source_revision | strings | select(test("^[0-9a-f]{40}$") and . == $lock[0].source_revision)
+    ' "$manifest") || die 'control image manifest revision does not match the OpenShell source lock'
     if ! verify_image "$reference" "$image_repository" openshell-control-images.yml; then
       verify_image "$reference" "$fork_repository" mitosu-runtime-images.yml
     fi
+    verify_control_image_source "$reference" "$revision"
   else
     die 'no approved provenance workflow for the runtime image reference'
   fi

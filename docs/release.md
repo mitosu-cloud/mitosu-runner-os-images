@@ -81,6 +81,12 @@ The protected control-image workflow builds only the OpenShell revision in `lock
 
 After verifying the release report and its image attestations, place the report JSON under `release` in the lock. Pack signing matches the driver provenance and the report's source revision to `source_revision`, then compares both OCI references to the corresponding reported index digests. Supply this revision with `--openshell-source-revision` when assembling the pack. The daemon checks the signed revision before accepting the pack or reopening it from its cache. Set `release` to `null` when selecting a new source revision. Signing resumes once the matching report is reviewed.
 
+Before runtime signing, verify both control image indexes against the approved
+publication workflows. The release check reads the Linux AMD64 and ARM64
+configurations by digest and requires each to identify the Mitosu OpenShell
+repository and the exact locked revision. Each index must contain distinct
+manifests for those two platforms.
+
 Production OpenShell packs must also contain
 `openshell_driver_vm_provenance`. Protected validation requires provenance
 schema 2, a clean source commit shared by the driver and its source-sensitive
