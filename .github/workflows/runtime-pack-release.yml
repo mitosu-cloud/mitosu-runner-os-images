@@ -51,14 +51,11 @@ defaults:
 jobs:
   validate-candidate:
     name: Validate reviewed release source
-    runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
-      attestations: read
       contents: read
-      packages: read
     env:
-      GH_TOKEN: ${{ github.token }}
       MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-validate
     outputs:
       pack_id: ${{ steps.inputs.outputs.pack_id }}
@@ -91,8 +88,8 @@ jobs:
           test "$SOURCE_BASE_URL" = "$expected_source"
           [[ "$RELEASE_TAG" == runtime-pack-* ]]
           printf 'pack_id=%s\n' "${RELEASE_TAG#runtime-pack-}" >> "$GITHUB_OUTPUT"
-          printf 'candidate_artifact=runtime-pack-candidate-%s\n' \
-            "$CANDIDATE_SHA256" >> "$GITHUB_OUTPUT"
+          printf 'candidate_artifact=runtime-pack-candidate-%s-%s\n' \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" >> "$GITHUB_OUTPUT"
 
       - name: Check out exact source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

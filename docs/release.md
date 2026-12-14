@@ -263,6 +263,7 @@ The unsigned candidate is a tar archive whose only top-level directory is
 ```sh
 COPYFILE_DISABLE=1 tar -C /path/to/parent -czf candidate.tar.gz pack
 sha256sum candidate.tar.gz
+sha512sum candidate.tar.gz
 ```
 
 On macOS, the environment setting keeps AppleDouble metadata entries out
@@ -274,23 +275,23 @@ Upload that archive to a **draft** release and pass its API asset URL to
 GitHub requires push-capable access to private draft assets. Only the existing
 protected `runtime-release` staging job fetches them, with its `GH_TOKEN`
 through `gh api` for an exact same-repository asset URL. The token is scoped
-to the download step. The job checks
-declared/downloaded lengths and the separately pinned candidate SHA-256, then
-uploads the verified bytes as a one-day, uncompressed Actions artifact. The
-staging job no longer depends on a particular self-hosted runner's filesystem.
-Credentials do not enter argv or generic-origin requests. The draft need not be
-published or made immutable; retain it on failure and remove it after the final
-runtime release succeeds.
+to the download step. Pass both reviewed digests as `candidate_sha256` and
+`candidate_sha512`. Staging on a fresh GitHub-hosted Linux ARM64 runner checks
+the declared length and both digests before uploading the exact bytes as a
+one-day, uncompressed Actions artifact. Both digests are part of the artifact
+name, and the signer selects it from the exact approved staging run.
+Retain the draft on failure and remove it after the final runtime release
+succeeds.
 
 After staging succeeds, dispatch `.github/workflows/runtime-pack-release.yml`
 with the exact source SHA, `runtime-pack-<pack_id>` release tag, successful
-candidate staging run ID, candidate SHA-256, and the explicit GitHub Release
-download directory URL for that tag.
+candidate staging run ID, both candidate digests, the independent ML-DSA-87
+approval, and the explicit GitHub Release download directory URL for that tag.
 The protected workflow requires schema 4, flat compressed source paths, and
-individual payloads below 2 GiB. A read-only job validates the reviewed source,
-input URL/identity contract and repository tests first. After environment
-approval, the protected job validates candidate bytes and OCI provenance before
-the signing step receives the private key. It rejects path
+individual payloads below 2 GiB. A read-only GitHub-hosted Linux ARM64 job
+validates the reviewed source, release inputs and repository tests first.
+After environment approval, the protected job validates candidate bytes
+and OCI provenance before the signing step receives the private key. It rejects path
 traversal, links, special files, undeclared files, size or mode mismatches,
 mutable or local OCI references, missing `openshell_driver_vm`, missing
 OpenShell control images, and missing attested `ubuntu-26.04-node` or

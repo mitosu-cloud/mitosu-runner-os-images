@@ -1141,8 +1141,15 @@ grep -Fq 'run-id: ${{ inputs.candidate_run_id }}' "$workflow" ||
   fail 'runtime-pack release does not download from the exact staging run'
 [[ $(grep -Fc 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093' \
   "$workflow") -eq 3 ]] || fail 'runtime-pack release does not pin all artifact downloads'
-[[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 2 ]] ||
-  fail 'runtime-pack validation and signing must use the dedicated ARM64 release lane'
+awk '
+  /^  validate-candidate:/ { validating = 1; next }
+  /^  [a-z-]+:/ { validating = 0 }
+  validating && /runs-on: ubuntu-24.04-arm/ { native = 1 }
+  validating && /(environment:|GH_TOKEN:|: write)/ { permission = 1 }
+  END { exit !(native && !permission) }
+' "$workflow" || fail 'runtime-pack source validation must use a read-only hosted ARM64 runner'
+[[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 1 ]] ||
+  fail 'runtime-pack signing must use the dedicated ARM64 release lane'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]' "$workflow") -eq 1 ]] ||
   fail 'runtime-pack publication must use the dedicated ARM64 publisher lane'
 if grep -Fq 'runs-on: [self-hosted, Linux, X64]' "$workflow"; then
@@ -1177,6 +1184,7 @@ for source_workflow in "$stage_workflow" "$publish_workflow"; do
       GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
       CANDIDATE_ASSET_URL=https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/releases/assets/123 \
       CANDIDATE_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+      CANDIDATE_SHA512="$(printf '%0128d' 0)" \
       RELEASE_TAG=v0.1 DISTRIBUTION=ubuntu-26.04 PROFILE=node \
       ARCHITECTURE=amd64 ALLOW_EMULATED=false bash -euo pipefail -c "$gate"; then
       [[ $requested_source == "$source_commit" ]] ||
@@ -1216,8 +1224,8 @@ awk '
   /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
   END { if (total != 1 || scoped != 1) exit 1 }
 ' "$stage_workflow" || fail 'candidate staging token is exposed outside candidate download'
-grep -Fq 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$stage_workflow" ||
-  fail 'candidate staging does not use the dedicated ARM64 release lane'
+grep -Fq 'runs-on: ubuntu-24.04-arm' "$stage_workflow" ||
+  fail 'candidate staging does not use a hosted ARM64 runner'
 grep -Fq 'environment: runtime-release' "$stage_workflow" ||
   fail 'candidate staging is not protected by the release environment'
 grep -Fq 'contents: write' "$stage_workflow" ||
@@ -1232,8 +1240,50 @@ grep -Fq 'scripts/download-runtime-pack-candidate.sh' "$stage_workflow" ||
   fail 'candidate staging does not use the bounded reviewed downloader'
 grep -Fq 'scripts/install-pinned-gh.sh' "$stage_workflow" ||
   fail 'candidate staging does not install the pinned GitHub CLI'
-grep -Fq 'sha256sum --check --strict' "$stage_workflow" ||
-  fail 'candidate staging does not verify the reviewed SHA-256'
+candidate_stage_step=$(awk '
+  /^      - name: Download and validate candidate$/ { selecting = 1; next }
+  selecting && /^        run: \|$/ { reading = 1; next }
+  reading && /^      - name:/ { exit }
+  reading && /^          / { print substr($0, 11) }
+' "$stage_workflow")
+[[ -n $candidate_stage_step ]] || fail 'candidate staging has no validation step'
+fixture_sha256=$(sha256_file "$staging/downloaded-candidate")
+fixture_sha512=$(sha512sum -- "$staging/downloaded-candidate")
+fixture_sha512=${fixture_sha512%% *}
+staged_candidate="$staging/runtime-pack-candidate-$fixture_sha256.tar"
+for candidate_hash_case in valid wrong-sha256 wrong-sha512; do
+  actual_sha256=$fixture_sha256
+  actual_sha512=$fixture_sha512
+  case "$candidate_hash_case" in
+    wrong-sha256) actual_sha256=$(printf '%064d' 0) ;;
+    wrong-sha512) actual_sha512=$(printf '%0128d' 0) ;;
+  esac
+  stage_output="$staging/stage-$candidate_hash_case.out"
+  stage_log="$staging/stage-$candidate_hash_case.log"
+  if (
+    cd -- "$REPOSITORY_ROOT"
+    env -i PATH="$staging/mock-bin:$PATH" RUNNER_TEMP="$staging" GITHUB_OUTPUT="$stage_output" \
+      GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
+      CANDIDATE_ASSET_URL=https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/releases/assets/123 \
+      CANDIDATE_SHA256="$actual_sha256" CANDIDATE_SHA512="$actual_sha512" \
+      bash -euo pipefail -c "$candidate_stage_step"
+  ) >"$stage_log" 2>&1; then
+    [[ $candidate_hash_case == valid ]] ||
+      fail "candidate staging accepted $candidate_hash_case"
+    grep -Fxq "path=$staged_candidate" "$stage_output" ||
+      fail 'candidate staging did not expose the verified file'
+    cmp -s "$staged_candidate" "$staging/downloaded-candidate" ||
+      fail 'candidate staging changed the verified candidate bytes'
+    rm -- "$staged_candidate"
+  else
+    [[ $candidate_hash_case != valid ]] || { cat "$stage_log" >&2; fail 'candidate staging rejected valid hashes'; }
+    grep -Fq 'FAILED' "$stage_log" ||
+      fail "candidate staging rejected $candidate_hash_case for an unrelated reason"
+    [[ ! -e $stage_output && ! -e $staging/runtime-pack-candidate-$actual_sha256.tar ]] ||
+      fail "candidate staging retained bytes or published a path after $candidate_hash_case"
+  fi
+done
+pass 'the staging step verifies both candidate hashes and removes rejected bytes'
 grep -Fq 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02' \
   "$stage_workflow" || fail 'candidate staging does not pin artifact upload'
 grep -Fq 'compression-level: 0' "$stage_workflow" ||
@@ -1244,8 +1294,24 @@ grep -Fq 'retention-days: 1' "$stage_workflow" ||
   fail 'signed runtime-pack artifacts are recompressed in transit'
 # GitHub expressions must remain literal here.
 # shellcheck disable=SC2016
-grep -Fq 'name: runtime-pack-candidate-${{ inputs.candidate_sha256 }}' "$stage_workflow" ||
-  fail 'candidate staging artifact is not bound to the reviewed SHA-256'
+grep -Fq 'name: runtime-pack-candidate-${{ inputs.candidate_sha256 }}-${{ inputs.candidate_sha512 }}' "$stage_workflow" ||
+  fail 'candidate staging artifact is not bound to both reviewed hashes'
+release_input_step=$(awk '
+  /^      - name: Validate immutable inputs$/ { selecting = 1; next }
+  selecting && /^        run: \|$/ { reading = 1; next }
+  reading && /^      - name:/ { exit }
+  reading && /^          / { print substr($0, 11) }
+' "$workflow")
+[[ -n $release_input_step ]] || fail 'runtime-pack release has no reviewed-input step'
+env -i PATH="$PATH" GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
+  GITHUB_OUTPUT="$staging/release-input.out" TARGET_OS=linux CANDIDATE_RUN_ID=123 \
+  SOURCE_SHA="$source_commit" WORKFLOW_SHA="$source_commit" RELEASE_TAG=runtime-pack-fixture \
+  SOURCE_BASE_URL=https://github.com/mitosu-cloud/mitosu-runner-os-images/releases/download/runtime-pack-fixture/ \
+  CANDIDATE_SHA256="$fixture_sha256" CANDIDATE_SHA512="$fixture_sha512" \
+  bash -euo pipefail -c "$release_input_step" ||
+  fail 'runtime-pack release failed to bind candidate lookup to the reviewed inputs'
+grep -Fxq "candidate_artifact=runtime-pack-candidate-$fixture_sha256-$fixture_sha512" "$staging/release-input.out" ||
+  fail 'runtime-pack release lookup does not use both reviewed hashes'
 if grep -Fq 'gh release upload' "$stage_workflow"; then
   fail 'candidate staging still uses the non-resumable GitHub Release upload path'
 fi
