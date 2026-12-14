@@ -1,0 +1,153 @@
+name: Promote approved runner image
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact runtime-image source revision containing the approved runner lock
+        required: true
+        type: string
+      candidate_asset_url:
+        description: Same-repository GitHub API URL for the staged runner OCI archive
+        required: true
+        type: string
+      candidate_sha256:
+        description: SHA-256 of the original runner OCI archive
+        required: true
+        type: string
+      candidate_sha512:
+        description: SHA-512 of the original runner OCI archive
+        required: true
+        type: string
+
+concurrency:
+  group: approved-runner-image-promotion
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: runtime-release
+    permissions:
+      # GitHub requires push access to retrieve a private draft asset.
+      contents: write
+      packages: write
+    outputs:
+      runner_reference: ${{ steps.runner.outputs.reference }}
+    steps:
+      - name: Validate immutable inputs
+        env:
+          CANDIDATE_ASSET_URL: ${{ inputs.candidate_asset_url }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
+          test "$GITHUB_REPOSITORY" = mitosu-cloud/mitosu-runner-os-images
+          [[ "$CANDIDATE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$CANDIDATE_SHA512" =~ ^[a-f0-9]{128}$ ]]
+          asset_prefix="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"
+          [[ "$CANDIDATE_ASSET_URL" == "$asset_prefix"* ]]
+          asset_id=${CANDIDATE_ASSET_URL#"$asset_prefix"}
+          [[ "$asset_id" =~ ^[1-9][0-9]{0,19}$ ]]
+
+      - name: Check out exact source revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install pinned release tools
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential curl jq perl python3-jsonschema skopeo
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          ./scripts/install-pinned-gh.sh "$RUNNER_TEMP/gh-cli"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" "$RUNNER_TEMP/gh-cli" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+          printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-runner-promotion.XXXXXXXX)" >> "$GITHUB_ENV"
+
+      - name: Download and verify the runner archive
+        env:
+          CANDIDATE_ASSET_URL: ${{ inputs.candidate_asset_url }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          candidate="$RUNNER_TEMP/runner.oci.tar"
+          [[ ! -e $candidate && ! -L $candidate ]]
+          trap 'rm -f -- "$candidate"' EXIT
+          ./scripts/download-runtime-pack-candidate.sh "$CANDIDATE_ASSET_URL" "$candidate"
+          printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
+          trap - EXIT
+
+      - name: Publish the approved runner by digest
+        id: runner
+        env:
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          test -n "$GH_TOKEN"
+          export REGISTRY_AUTH_FILE
+          REGISTRY_AUTH_FILE=$(mktemp "$RUNNER_TEMP/runner-ghcr-auth.XXXXXXXX")
+          trap 'rm -f -- "$REGISTRY_AUTH_FILE"' EXIT
+          printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 | tr -d '\n' \
+            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' > "$REGISTRY_AUTH_FILE"
+          unset GH_TOKEN
+          reference=$(./scripts/publish-runner-image.sh "$RUNNER_TEMP/runner.oci.tar")
+          printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
+
+  verify-pull:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install OCI reader
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq skopeo
+
+      - name: Verify both runner platforms with read-only package access
+        env:
+          RUNNER_REFERENCE: ${{ needs.publish.outputs.runner_reference }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          expected=$(jq -er '.repository + "@" + .index_digest' locks/runner.json)
+          test "$RUNNER_REFERENCE" = "$expected"
+          test -n "$GH_TOKEN"
+          readback=$(mktemp -d "$RUNNER_TEMP/runner-readback.XXXXXXXX")
+          trap 'rm -rf -- "$readback"' EXIT
+          authfile="$readback/auth.json"
+          printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 | tr -d '\n' \
+            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' > "$authfile"
+          unset GH_TOKEN
+          archive="$readback/runner.oci.tar"
+          skopeo copy --all --preserve-digests --src-authfile "$authfile" --src-tls-verify=true \
+            "docker://$RUNNER_REFERENCE" "oci-archive:$archive"
+          python3 scripts/verify-runner-images.py verify-archive "$archive"
+          printf 'Published and verified both platforms of %s with read-only package access.\n' \
+            "$RUNNER_REFERENCE" >> "$GITHUB_STEP_SUMMARY"

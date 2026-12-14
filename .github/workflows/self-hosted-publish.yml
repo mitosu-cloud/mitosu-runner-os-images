@@ -54,6 +54,9 @@ jobs:
   build:
     name: Build and verify (${{ matrix.architecture }})
     runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +104,27 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/bin/podman"
           printf '%s\n' "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-workload.XXXXXXXX)" >> "$GITHUB_ENV"
+
+      - name: Pull the locked runner with read-only package access
+        env:
+          TARGET_ARCH: ${{ matrix.architecture }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source scripts/lib/podman.sh
+          reference=$(jq -er '
+            select(.repository == "ghcr.io/mitosu-cloud/mitosurunner" and .status == "locked"
+              and (.index_digest | test("^sha256:[a-f0-9]{64}$")))
+            | .repository + "@" + .index_digest
+          ' locks/runner.json)
+          umask 077
+          test -n "$GH_TOKEN"
+          authfile=$(mktemp "$RUNNER_TEMP/runner-read-auth.XXXXXXXX")
+          trap 'rm -f -- "$authfile"' EXIT
+          printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 | tr -d '\n' \
+            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' > "$authfile"
+          unset GH_TOKEN
+          run_podman pull --authfile "$authfile" --arch "$TARGET_ARCH" "$reference"
+          test "$(run_podman image inspect --format '{{.Architecture}}' "$reference")" = "$TARGET_ARCH"
 
       - name: Build and exercise the locked native image
         env:

@@ -395,6 +395,23 @@ signature and `MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64` to the independently
 provisioned public DER in unwrapped base64. Both are public repository variables
 used by the protected signer and publisher. Keep the private key offline.
 
+Dispatch **Promote approved runner image** from the release source revision.
+Upload the original runner OCI archive to a draft release in this repository.
+Set `source_sha` to the workflow commit containing the approved lock and
+`candidate_asset_url` to the draft asset's exact GitHub API URL. Supply
+`candidate_sha256` and `candidate_sha512` for the original OCI archive.
+The `runtime-release` environment protects publication. The workflow
+verifies both archive digests and the independent ML-DSA-87 lock proof
+before copying the approved image by digest to GHCR. It verifies both
+platform manifests after upload. A separate job pulls the image using
+read-only package access and checks both binaries against the lock again.
+
+Grant this workflow repository write access under **Manage Actions access**
+for the `mitosurunner` GHCR package if it already exists. Native workload
+jobs pull the same digest using the repository's read-only workflow token.
+The package can retain its configured visibility.
+[GitHub package access settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility)
+
 On the authenticated OCI publishing host, supply those values as
 `RUNNER_LOCK_PROOF_B64` and `RUNNER_LOCK_PIN_B64`. Supply the public candidate
 approval and pack signing pins as `APPROVAL_PIN_B64` and `PACK_PIN_B64`.

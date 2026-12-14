@@ -121,11 +121,12 @@ input. Base images and package snapshots continue to use their normal locked sou
 make build DISTRIBUTION=ubuntu-26.04 PROFILE=node RUNNER_ARCHIVE="$RUNNER_OCI_ARCHIVE"
 ```
 
-Publish only after the offline runner-lock approval is in place. An
-authenticated registry operator runs the publisher with Skopeo, the
-approved public pins and proof. The publisher stages only hash-verified OCI
-blobs, copies both platforms by digest, and verifies the bytes read back
-from the registry. [Runner lock approval](docs/release.md#approve-the-locked-runner-image)
+After offline runner-lock approval, use the protected **Promote approved
+runner image** workflow or run the publisher on an authenticated registry
+host. The publisher stages hash-verified OCI blobs, copies both platforms
+by digest, and verifies the bytes read back from the registry. The workflow
+also checks both platforms using the read-only package access used by
+native workload builds. [Runner lock approval](docs/release.md#approve-the-locked-runner-image)
 
 ```sh
 RUNNER_INDEX_REFERENCE=$(scripts/publish-runner-image.sh "$RUNNER_OCI_ARCHIVE") || exit

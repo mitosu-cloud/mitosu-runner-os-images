@@ -1168,7 +1168,10 @@ if grep -Fq 'actions/deploy-pages@' "$workflow"; then
 fi
 [[ -f $stage_workflow && ! -L $stage_workflow ]] ||
   fail 'protected candidate staging workflow is missing or unsafe'
-for source_workflow in "$stage_workflow" "$publish_workflow"; do
+runner_promotion="$REPOSITORY_ROOT/.github/workflows/publish-runner-image.yml"
+[[ -f $runner_promotion && ! -L $runner_promotion ]] ||
+  fail 'protected runner promotion workflow is missing or unsafe'
+for source_workflow in "$stage_workflow" "$publish_workflow" "$runner_promotion"; do
   gate=$(awk '
     /^      - name: Validate immutable inputs$/ { validating = 1; next }
     /^      - name: Check out exact source revision$/ { checkout = reading; exit }
@@ -1195,7 +1198,76 @@ for source_workflow in "$stage_workflow" "$publish_workflow"; do
     fi
   done
 done
-pass 'candidate staging and workload publication bind the source before checkout'
+pass 'candidate and image publication workflows bind the source before checkout'
+awk '
+  /^      - name:/ { publication = ($0 == "      - name: Publish the approved runner by digest") }
+  /^    environment: runtime-release$/ { environment = NR }
+  /^      packages: write$/ { registry = NR }
+  /name: Download and verify the runner archive/ { download = NR }
+  publication && /RUNNER_LOCK_PROOF_B64:/ { proof = NR }
+  publication && /scripts\/publish-runner-image.sh/ { push = NR }
+  /^  verify-pull:$/ { readback = NR }
+  readback && /packages: read/ { reader = NR }
+  readback && /(packages: write|environment:)/ { extra_access = 1 }
+  readback && /--src-authfile/ { authenticated = NR }
+  readback && /verify-runner-images.py verify-archive/ { verified = NR }
+  END {
+    exit !(environment && environment < registry && registry < download &&
+      download < proof && proof < push && push < readback && readback < reader &&
+      reader < authenticated && authenticated < verified && !extra_access)
+  }
+' "$runner_promotion" || fail 'runner promotion must authenticate the runner lock inside the protected environment'
+awk '
+  /^      - name:/ {
+    needs_token = ($0 == "      - name: Publish the approved runner by digest" ||
+                   $0 == "      - name: Download and verify the runner archive" ||
+                   $0 == "      - name: Verify both runner platforms with read-only package access")
+  }
+  /^[[:space:]]+GH_TOKEN:/ { total++; scoped += needs_token }
+  END { exit !(total == 3 && total == scoped) }
+' "$runner_promotion" || fail 'runner promotion exposes repository credentials outside its authenticated steps'
+runner_publish_step=$(awk '
+  /^      - name: Publish the approved runner by digest$/ { selecting = 1; next }
+  selecting && /^        run: \|$/ { reading = 1; next }
+  reading && /^      - name:/ { exit }
+  reading && /^          / { print substr($0, 11) }
+' "$runner_promotion")
+[[ -n $runner_publish_step ]] || fail 'runner promotion has no publication script'
+promotion="$staging/runner-promotion"
+mkdir -p -- "$promotion/scripts"
+cat >"$promotion/scripts/publish-runner-image.sh" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+test "$1" = "$RUNNER_TEMP/runner.oci.tar"
+test -z "${GH_TOKEN+x}"
+auth=$(printf '%s' 'runner-fixture:dummy-credential' | base64 | tr -d '\n')
+jq -e --arg auth "$auth" '.auths == {"ghcr.io": {auth: $auth}}' "$REGISTRY_AUTH_FILE" >/dev/null
+[[ ${PROMOTION_FAILURE:-} != yes ]] || { printf 'simulated publish refusal\n' >&2; exit 1; }
+printf 'ghcr.io/mitosu-cloud/mitosurunner@sha256:%064d\n' 1
+MOCK
+chmod 0700 "$promotion/scripts/publish-runner-image.sh"
+for promotion_failure in no yes; do
+  promotion_output="$promotion/output-$promotion_failure"
+  promotion_log="$promotion/log-$promotion_failure"
+  if (
+    cd -- "$promotion"
+    env -i PATH="$PATH" RUNNER_TEMP="$promotion" GITHUB_OUTPUT="$promotion_output" \
+      GH_TOKEN=dummy-credential GITHUB_ACTOR=runner-fixture PROMOTION_FAILURE="$promotion_failure" \
+      bash -euo pipefail -c "$runner_publish_step"
+  ) >"$promotion_log" 2>&1; then
+    [[ $promotion_failure == no ]] || fail 'runner promotion hid a refused publication'
+    grep -Eq '^reference=ghcr.io/mitosu-cloud/mitosurunner@sha256:[a-f0-9]{64}$' "$promotion_output" ||
+      fail 'runner promotion omitted the immutable reference'
+  else
+    [[ $promotion_failure == yes ]] || { cat "$promotion_log" >&2; fail 'runner promotion rejected a verified reference'; }
+    grep -Fq 'simulated publish refusal' "$promotion_log" ||
+      fail 'runner promotion refused the test fixture for an unrelated reason'
+    [[ ! -e $promotion_output ]] || fail 'failed runner promotion emitted a reference'
+  fi
+  [[ -z $(find "$promotion" -maxdepth 1 -name 'runner-ghcr-auth.*' -print -quit) ]] ||
+    fail 'runner promotion retained registry credentials'
+done
+pass 'protected runner promotion scopes credentials and exposes only a successfully published digest'
 awk '
   /^  build:/ { build = NR }
   /^  publish:/ { publish = NR }
@@ -1219,6 +1291,22 @@ awk '
     fail 'protected workload publication must authenticate its runner lock'
 }
 pass 'native workload archives are checked before publication credentials are used'
+awk '
+  /^  build:$/ { native = NR }
+  /^  publish:$/ { release = NR }
+  /^      - name:/ { pull_step = ($0 == "      - name: Pull the locked runner with read-only package access") }
+  native && !release && /packages: read/ { reader = NR }
+  native && !release && /GH_TOKEN:/ { credentials++; scoped += pull_step }
+  pull_step && /run_podman pull --authfile/ { pull = NR }
+  /name: Build and exercise the locked native image/ { build = NR }
+  END {
+    exit !(native && native < reader && reader < pull && pull < build && build < release &&
+      credentials == 1 && scoped == 1)
+  }
+' "$publish_workflow" || fail 'native workload builds need a scoped read-only pull before executing the image build'
+grep -Fq -- '--pull=missing' "$REPOSITORY_ROOT/scripts/build-images.sh" ||
+  fail 'workload builds must use locally staged registry layers when present'
+pass 'native workload builds pre-pull the pinned runner using read-only package access'
 awk '
   /^      - name:/ { download = ($0 == "      - name: Download and validate candidate") }
   /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
