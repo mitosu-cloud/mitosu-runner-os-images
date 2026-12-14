@@ -58,7 +58,6 @@ jobs:
     env:
       MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-validate
     outputs:
-      pack_id: ${{ steps.inputs.outputs.pack_id }}
       candidate_artifact: ${{ steps.inputs.outputs.candidate_artifact }}
     steps:
       - name: Validate immutable inputs
@@ -87,7 +86,6 @@ jobs:
           expected_source="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/"
           test "$SOURCE_BASE_URL" = "$expected_source"
           [[ "$RELEASE_TAG" == runtime-pack-* ]]
-          printf 'pack_id=%s\n' "${RELEASE_TAG#runtime-pack-}" >> "$GITHUB_OUTPUT"
           printf 'candidate_artifact=runtime-pack-candidate-%s-%s\n' \
             "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" >> "$GITHUB_OUTPUT"
 
@@ -174,8 +172,8 @@ jobs:
           python3 ./scripts/verify-runner-images.py verify-macos-rootfs \
             "$RUNNER_TEMP/native-runtime-source/pack"
 
-  sign-runtime-pack:
-    name: Validate, sign, and stage reviewed runtime pack
+  qualify-runtime-pack:
+    name: Qualify the approved archive and workload images
     needs: [validate-candidate, verify-darwin-runtime]
     if: >-
       ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
@@ -183,17 +181,17 @@ jobs:
            (inputs.target_os == 'macos' && needs.verify-darwin-runtime.result == 'success')) }}
     runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]
     timeout-minutes: 45
-    environment: runtime-release
     outputs:
+      manifest_sha512: ${{ steps.approval.outputs.manifest_sha512 }}
+      manifest_artifact: ${{ steps.manifest.outputs.artifact }}
       publisher_labels: ${{ steps.publisher.outputs.labels }}
     permissions:
       actions: read
-      contents: write
+      contents: read
       attestations: read
       packages: read
     env:
-      GH_TOKEN: ${{ github.token }}
-      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign
+      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-qualify
     steps:
       - name: Check out exact source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -228,6 +226,7 @@ jobs:
 
       - name: Verify protected candidate staging run
         env:
+          GH_TOKEN: ${{ github.token }}
           CANDIDATE_ARTIFACT: ${{ needs.validate-candidate.outputs.candidate_artifact }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
           SOURCE_SHA: ${{ inputs.source_sha }}
@@ -250,12 +249,11 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: ${{ needs.validate-candidate.outputs.candidate_artifact }}
-          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/release-input/artifact
+          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-qualify/release-input/artifact
           github-token: ${{ github.token }}
           run-id: ${{ inputs.candidate_run_id }}
 
       - name: Validate candidate artifact
-        id: candidate
         env:
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
           CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
@@ -280,9 +278,8 @@ jobs:
           ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --target-os "$TARGET_OS" --github-release
           pack_id=$(jq -er '.pack_id' "$pack/manifest.json")
           test "$RELEASE_TAG" = "runtime-pack-$pack_id"
-          printf 'pack_id=%s\n' "$pack_id" >> "$GITHUB_OUTPUT"
 
-      - name: Verify independent approval before signing
+      - name: Verify independent approval before inspection
         id: approval
         env:
           APPROVAL_B64: ${{ inputs.approval_b64 }}
@@ -302,6 +299,7 @@ jobs:
 
       - name: Verify OCI image provenance, workload platforms, and Linux guest disks
         env:
+          GH_TOKEN: ${{ github.token }}
           TARGET_OS: ${{ inputs.target_os }}
           RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
           RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
@@ -325,74 +323,12 @@ jobs:
           cleanup_registry
           trap - EXIT
 
-      - name: Revalidate, sign, and stage
-        id: release
-        env:
-          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
-          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
-          PACK_ID: ${{ needs.validate-candidate.outputs.pack_id }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM }}
-          PQ_SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM }}
-          PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
-          SOURCE_BASE_URL: ${{ inputs.source_base_url }}
-          TARGET_OS: ${{ inputs.target_os }}
-          APPROVED_MANIFEST_SHA512: ${{ steps.approval.outputs.manifest_sha512 }}
-        run: |
-          expected_public_key=$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)
-          [[ "$expected_public_key" =~ ^[a-f0-9]{64}$ ]]
-          export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$expected_public_key"
-          [[ -n "$SIGNING_KEY_PEM" ]]
-          candidate="$MITOSU_BUILD_ROOT/release-input/candidate.tar"
-          printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
-          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
-          pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
-          ./scripts/validate-production-runtime-pack.sh --pack-dir "$pack" --target-os "$TARGET_OS" --github-release >/dev/null
-          test "$(jq -er '.pack_id' "$pack/manifest.json")" = "$PACK_ID"
-
-          signing_inputs=$(mktemp -d "$RUNNER_TEMP/runtime-pack-keys.XXXXXXXX")
-          key_file="$signing_inputs/ed25519.pem"
-          pq_key_file="$signing_inputs/ml-dsa-87.pem"
-          cleanup_key() {
-            rm -rf -- "$signing_inputs"
-          }
-          trap cleanup_key EXIT
-          (umask 077; printf '%s\n' "$SIGNING_KEY_PEM" > "$key_file")
-          signing=(--pack-dir "$pack" --private-key "$key_file" --source "$SOURCE_BASE_URL"
-                   --approved-manifest-sha512 "$APPROVED_MANIFEST_SHA512")
-          verification=(--pack-dir "$pack" --public-key "$expected_public_key")
-          [[ -n $PQ_PIN_B64 && -n $PQ_SIGNING_KEY_PEM ]] || {
-            echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
-            exit 1
-          }
-          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$signing_inputs/ml-dsa-87.der"
-          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
-          (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
-          signing+=(--ml-dsa-87-private-key "$pq_key_file")
-          verification+=(--ml-dsa-87-public-key "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY")
-          unset SIGNING_KEY_PEM PQ_SIGNING_KEY_PEM
-          ./scripts/sign-runtime-pack.sh "${signing[@]}" >/dev/null
-          test "$(tr -d '[:space:]' < "$pack/ed25519-public-key.hex")" = "$expected_public_key"
-          ./scripts/verify-runtime-pack.sh "${verification[@]}" >/dev/null
-          cleanup_key
-          trap - EXIT
-
-          release_dir="$MITOSU_BUILD_ROOT/release-output"
-          install -d -m 0700 "$release_dir"
-          # The signed source inventory is already compressed and flat.
-          cp -- "$pack/"* "$release_dir/"
-          (
-            cd "$release_dir"
-            export LC_ALL=C
-            sha256sum -- * > SHA256SUMS
-          )
-
-      - name: Select publisher for the signed bundle
+      - name: Select publisher for the qualified bundle
         id: publisher
         run: |
-          release_dir="$MITOSU_BUILD_ROOT/release-output"
+          pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
           bundle_bytes=0
-          for asset in "$release_dir/"*; do
+          for asset in "$pack/"*; do
             [[ -f $asset && ! -L $asset ]]
             asset_bytes=$(stat -c %s -- "$asset")
             ((asset_bytes > 0 && asset_bytes < 2147483648))
@@ -407,20 +343,259 @@ jobs:
           fi
           printf 'labels=%s\n' "$labels" >> "$GITHUB_OUTPUT"
 
-      - name: Upload signed release bundle
+      - name: Prepare the qualified manifest
+        id: manifest
+        run: |
+          manifest="$MITOSU_BUILD_ROOT/release-input/extracted/pack/manifest.json"
+          printf 'artifact=runtime-pack-qualified-manifest-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'path=%s\n' "$manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the qualified manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ inputs.release_tag }}
-          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/release-output/
+          name: ${{ steps.manifest.outputs.artifact }}
+          path: ${{ steps.manifest.outputs.path }}
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-runtime-pack:
+    name: Sign the independently approved manifest
+    needs: qualify-runtime-pack
+    if: ${{ !cancelled() && needs.qualify-runtime-pack.result == 'success' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    environment: runtime-release
+    permissions:
+      contents: read
+    outputs:
+      signatures_artifact: ${{ steps.release.outputs.artifact }}
+    env:
+      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign
+    steps:
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Install signing tools
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          ./scripts/install-hosted-ubuntu-packages.sh build-essential ca-certificates curl jq perl python3-jsonschema
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+
+      - name: Prepare a private signing directory
+        run: install -d -m 0700 "$MITOSU_BUILD_ROOT/approved"
+
+      - name: Download the qualified manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.qualify-runtime-pack.outputs.manifest_artifact }}
+          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/approved
+
+      - name: Verify independent approval before signing
+        id: approval
+        env:
+          APPROVAL_B64: ${{ inputs.approval_b64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+          QUALIFIED_MANIFEST_SHA512: ${{ needs.qualify-runtime-pack.outputs.manifest_sha512 }}
+        run: |
+          manifest="$MITOSU_BUILD_ROOT/approved/manifest.json"
+          approved_manifest=$(./scripts/runtime-pack-approval.sh verify "$SOURCE_SHA" "$RELEASE_TAG" "$CANDIDATE_RUN_ID" \
+            "$CANDIDATE_SHA256" "$CANDIDATE_SHA512" "$manifest" --print-manifest-sha512)
+          [[ "$approved_manifest" =~ ^[a-f0-9]{128}$ && "$approved_manifest" == "$QUALIFIED_MANIFEST_SHA512" ]]
+          printf 'manifest_sha512=%s\n' "$approved_manifest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign and verify the approved manifest
+        id: release
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM }}
+          PQ_SIGNING_KEY_PEM: ${{ secrets.MITOSU_RUNTIME_PACK_ML_DSA_87_SIGNING_KEY_PEM }}
+          PQ_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          SOURCE_BASE_URL: ${{ inputs.source_base_url }}
+          APPROVED_MANIFEST_SHA512: ${{ steps.approval.outputs.manifest_sha512 }}
+        run: |
+          expected_public_key=$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)
+          [[ "$expected_public_key" =~ ^[a-f0-9]{64}$ ]]
+          export MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX="$expected_public_key"
+          [[ -n "$SIGNING_KEY_PEM" ]]
+          pack="$MITOSU_BUILD_ROOT/approved"
+
+          signing_inputs=$(mktemp -d "$RUNNER_TEMP/runtime-pack-keys.XXXXXXXX")
+          key_file="$signing_inputs/ed25519.pem"
+          pq_key_file="$signing_inputs/ml-dsa-87.pem"
+          cleanup_key() {
+            rm -rf -- "$signing_inputs"
+          }
+          trap cleanup_key EXIT
+          (umask 077; printf '%s\n' "$SIGNING_KEY_PEM" > "$key_file")
+          signing=(--manifest-only --pack-dir "$pack" --private-key "$key_file" --source "$SOURCE_BASE_URL"
+                   --approved-manifest-sha512 "$APPROVED_MANIFEST_SHA512")
+          [[ -n $PQ_PIN_B64 && -n $PQ_SIGNING_KEY_PEM ]] || {
+            echo 'Configure both the ML-DSA-87 public pin and signing key.' >&2
+            exit 1
+          }
+          export MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY="$signing_inputs/ml-dsa-87.der"
+          printf '%s' "$PQ_PIN_B64" | base64 --decode > "$MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY"
+          (umask 077; printf '%s\n' "$PQ_SIGNING_KEY_PEM" > "$pq_key_file")
+          signing+=(--ml-dsa-87-private-key "$pq_key_file")
+          unset SIGNING_KEY_PEM PQ_SIGNING_KEY_PEM
+          ./scripts/sign-runtime-pack.sh "${signing[@]}" >/dev/null
+          test "$(tr -d '[:space:]' < "$pack/ed25519-public-key.hex")" = "$expected_public_key"
+          cleanup_key
+          trap - EXIT
+
+          printf 'artifact=runtime-pack-signatures-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the detached release signatures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.release.outputs.artifact }}
+          path: |
+            /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/approved/manifest.sig
+            /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/approved/manifest.ml-dsa-87.sig
+            /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/approved/ed25519-public-key.hex
+            /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}-sign/approved/release-handoff.json
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble-runtime-pack:
+    name: Assemble the release from authenticated inputs
+    needs: [validate-candidate, qualify-runtime-pack, sign-runtime-pack]
+    if: >-
+      ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
+          needs.qualify-runtime-pack.result == 'success' && needs.sign-runtime-pack.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      bundle_artifact: ${{ steps.assembled.outputs.artifact }}
+    steps:
+      - name: Prepare private release staging
+        id: staging
+        run: |
+          temporary_root=$(realpath -e -- "$RUNNER_TEMP")
+          staging=$(mktemp -d -- "$temporary_root/assembled-runtime-release.XXXXXXXX")
+          printf 'directory=%s\n' "$staging" >> "$GITHUB_OUTPUT"
+
+      - name: Download the approved archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.validate-candidate.outputs.candidate_artifact }}
+          path: ${{ steps.staging.outputs.directory }}/candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.candidate_run_id }}
+
+      - name: Download the detached release signatures
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.sign-runtime-pack.outputs.signatures_artifact }}
+          path: ${{ steps.staging.outputs.directory }}/signatures
+
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify source and install validation tools
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = aarch64
+          packages=(build-essential ca-certificates curl jq perl python3-jsonschema zstd)
+          if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
+            ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends "${packages[@]}"
+          else
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
+          fi
+
+      - name: Install pinned ML-DSA-capable OpenSSL
+        run: |
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+
+      - name: Authenticate the archive and assemble the signed pack
+        id: assembled
+        env:
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_SHA512: ${{ inputs.candidate_sha512 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RELEASE_STAGING: ${{ steps.staging.outputs.directory }}
+        run: |
+          staging="$RELEASE_STAGING"
+          shopt -s dotglob nullglob
+          archive=("$staging/candidate/"*)
+          ((${#archive[@]} == 1))
+          candidate=${archive[0]}
+          [[ -f $candidate && ! -L $candidate ]]
+          printf '%s  %s\n' "$CANDIDATE_SHA256" "$candidate" | sha256sum --check --strict
+          printf '%s  %s\n' "$CANDIDATE_SHA512" "$candidate" | sha512sum --check --strict
+          ./scripts/extract-runtime-pack-candidate.py "$candidate" "$staging/source"
+          rm -- "$candidate"
+          pack="$staging/source/pack"
+          for name in manifest.sig manifest.ml-dsa-87.sig ed25519-public-key.hex release-handoff.json; do
+            source="$staging/signatures/$name"
+            [[ -f $source && ! -L $source && ! -e $pack/$name && ! -L $pack/$name ]]
+            install -m 0400 -- "$source" "$pack/$name"
+          done
+
+          pin="$staging/runtime-pack-pq-public.der"
+          printf '%s' "$PACK_PIN_B64" | base64 --decode > "$pin"
+          ./scripts/verify-runtime-pack.sh --pack-dir "$pack" --ml-dsa-87-public-key "$pin" \
+            --public-key "$(tr -d '[:space:]' < release/runtime-pack-ed25519-public-key.hex)"
+          (
+            cd "$pack"
+            export LC_ALL=C
+            sha256sum -- * > SHA256SUMS
+          )
+          printf 'artifact=runtime-pack-signed-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'directory=%s\n' "$pack" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the reassembled signed release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.assembled.outputs.artifact }}
+          path: ${{ steps.assembled.outputs.directory }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
 
+      - name: Remove private assembly staging
+        if: ${{ always() && steps.staging.outcome == 'success' }}
+        env:
+          RELEASE_STAGING: ${{ steps.staging.outputs.directory }}
+        run: |
+          temporary_root=$(realpath -e -- "$RUNNER_TEMP")
+          [[ ${RELEASE_STAGING%/*} == "$temporary_root" && ${RELEASE_STAGING##*/} == assembled-runtime-release.???????? ]]
+          rm -rf -- "$RELEASE_STAGING"
+
   publish-release:
     name: Attest, publish, and verify immutable GitHub assets
-    needs: [validate-candidate, sign-runtime-pack]
-    if: ${{ !cancelled() && needs.validate-candidate.result == 'success' && needs.sign-runtime-pack.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.sign-runtime-pack.outputs.publisher_labels) }}
+    needs: [validate-candidate, qualify-runtime-pack, sign-runtime-pack, assemble-runtime-pack]
+    if: >-
+      ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
+          needs.qualify-runtime-pack.result == 'success' && needs.sign-runtime-pack.result == 'success' &&
+          needs.assemble-runtime-pack.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}
     # uploads.github.com is substantially slower than Actions artifact storage on
     # the protected publisher path. Preserve the measured low-speed guard below,
     # but allow the reviewed 567 MB bundle to finish at its observed throughput.
@@ -441,7 +616,7 @@ jobs:
       - name: Download signed release bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: ${{ inputs.release_tag }}
+          name: ${{ needs.assemble-runtime-pack.outputs.bundle_artifact }}
           path: ${{ steps.staging.outputs.directory }}/pack
 
       - name: Check out exact source revision
@@ -631,10 +806,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE_ARTIFACT: ${{ needs.validate-candidate.outputs.candidate_artifact }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          BUNDLE_ARTIFACT: ${{ needs.assemble-runtime-pack.outputs.bundle_artifact }}
+          MANIFEST_ARTIFACT: ${{ needs.qualify-runtime-pack.outputs.manifest_artifact }}
+          SIGNATURES_ARTIFACT: ${{ needs.sign-runtime-pack.outputs.signatures_artifact }}
         run: |
           while IFS=$'\t' read -r artifact_id artifact_name; do
-            if [[ "$artifact_name" == "$RELEASE_TAG" ]]; then
+            if [[ "$artifact_name" == "$BUNDLE_ARTIFACT" || "$artifact_name" == "$MANIFEST_ARTIFACT" || "$artifact_name" == "$SIGNATURES_ARTIFACT" ]]; then
               gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id"
             fi
           done < <(

@@ -18,6 +18,8 @@ usage: sign-runtime-pack.sh \
 
 Protected signing can supply --approved-manifest-sha512 to bind both signatures
 to the exact manifest reviewed by the independent release authority.
+With --manifest-only, supply a directory containing manifest.json and the
+approved SHA-512. Use this mode after qualifying the full archive separately.
 Set MITOSU_RUNTIME_PACK_ED25519_PUBLIC_KEY_HEX to check the approved Ed25519 signer.
 
 Writes manifest.sig, manifest.ml-dsa-87.sig, ed25519-public-key.hex, and release-handoff.json without
@@ -30,6 +32,7 @@ private_key=
 pq_private=
 approved_manifest_sha512=
 source_value=
+manifest_only=false
 
 while (($# > 0)); do
   case "$1" in
@@ -52,6 +55,10 @@ while (($# > 0)); do
       [[ ${2:-} =~ ^[a-f0-9]{128}$ ]] || die 'expected an approved SHA-512 manifest digest'
       approved_manifest_sha512=$2
       shift 2
+      ;;
+    --manifest-only)
+      manifest_only=true
+      shift
       ;;
     --source)
       (($# >= 2)) || die '--source requires a value'
@@ -76,6 +83,10 @@ require_command jsonschema
 
 [[ -n $pack_dir ]] || die '--pack-dir is required'
 [[ -n $private_key ]] || die '--private-key is required'
+if [[ $manifest_only == true ]]; then
+  [[ -n $approved_manifest_sha512 ]] || die 'manifest-only signing requires an approved manifest SHA-512'
+  [[ $source_value == https://* ]] || die 'manifest-only signing requires an HTTPS release source'
+fi
 [[ -n $source_value ]] || die '--source is required'
 pack_dir=$(realpath -e -- "$pack_dir")
 [[ -d $pack_dir && ! -L $pack_dir ]] || die '--pack-dir must be a non-symlink directory'
@@ -152,8 +163,12 @@ if [[ -n $approved_manifest_sha512 ]]; then
   [[ ${actual_manifest_sha512%% *} == "$approved_manifest_sha512" ]] ||
     die 'manifest does not match the approved SHA-512 digest'
 fi
-"$SCRIPT_DIR/verify-runtime-pack-candidate.sh" --pack-dir "$pack_dir" \
-  --manifest-snapshot "$manifest" >/dev/null
+if [[ $manifest_only == true ]]; then
+  validate_json_schema "$REPOSITORY_ROOT/schemas/runtime-pack.schema.json" "$manifest"
+else
+  "$SCRIPT_DIR/verify-runtime-pack-candidate.sh" --pack-dir "$pack_dir" \
+    --manifest-snapshot "$manifest" >/dev/null
+fi
 manifest_unchanged() {
   [[ -f $pack_dir/manifest.json && ! -L $pack_dir/manifest.json ]] &&
     cmp -s -- "$manifest" "$pack_dir/manifest.json"
@@ -228,9 +243,14 @@ install -m 0444 -- "$staging/manifest.ml-dsa-87.sig" "$pack_dir/manifest.ml-dsa-
 install -m 0444 -- "$staging/manifest.sig" "$pack_dir/manifest.sig"
 install -m 0444 -- "$staging/ed25519-public-key.hex" "$pack_dir/ed25519-public-key.hex"
 install -m 0444 -- "$staging/release-handoff.json" "$pack_dir/release-handoff.json"
-"$SCRIPT_DIR/verify-runtime-pack.sh" \
-  --pack-dir "$pack_dir" \
-  --public-key "$public_key_hex" --ml-dsa-87-public-key "$pq_public" >/dev/null
+if [[ $manifest_only == true ]]; then
+  openssl pkeyutl -verify -rawin -pubin -keyform DER -inkey "$pq_public" \
+    -in "$staging/pq.msg" -sigfile "$pack_dir/manifest.ml-dsa-87.sig" >/dev/null
+else
+  "$SCRIPT_DIR/verify-runtime-pack.sh" \
+    --pack-dir "$pack_dir" \
+    --public-key "$public_key_hex" --ml-dsa-87-public-key "$pq_public" >/dev/null
+fi
 outputs_installed=false
 rm -rf -- "$staging"
 rmdir -- "$lock"

@@ -756,6 +756,83 @@ for pages_pack_id in pages-prior-linux-x86_64 pages-current-linux-x86_64; do
   "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${signing[@]}" >/dev/null
 done
 pass 'protected signing uses the approved manifest bytes for both signatures'
+workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
+fixture_root="$staging/assembly"
+mkdir -p -- "$fixture_root/input" "$fixture_root/release-state/candidate" "$fixture_root/qualified"
+"$REPOSITORY_ROOT/scripts/assemble-runtime-pack.sh" \
+  --output "$fixture_root/input/pack" --pack-id detached-linux-x86_64 --target-os linux --target-arch x86_64 \
+  --compression zstd --openshell-source-revision "$source_commit" --oci-images "$staging/oci-images.json" \
+  --artifact openshell_driver_vm "$staging/openshell-driver-vm" bin/openshell-driver-vm true >/dev/null
+COPYFILE_DISABLE=1 tar -cf "$fixture_root/release-state/candidate/unsigned.tar" -C "$fixture_root/input" pack
+qualified="$fixture_root/qualified"
+cp -- "$fixture_root/input/pack/manifest.json" "$qualified/manifest.json"
+approved=$(openssl dgst -sha512 -r "$qualified/manifest.json")
+detached=(--manifest-only --pack-dir "$qualified" --private-key "$staging/pages-signing-key.pem"
+          --ml-dsa-87-private-key "$staging/pq.pem" --source https://github.com/mitosu-cloud/runtime-fixture/releases/download/fixture/)
+if "$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${detached[@]}" >"$staging/detached-no-approval.log" 2>&1; then
+  fail 'manifest-only signing accepted a missing approval digest'
+fi
+grep -Fq 'manifest-only signing requires an approved manifest SHA-512' "$staging/detached-no-approval.log"
+"$REPOSITORY_ROOT/scripts/sign-runtime-pack.sh" "${detached[@]}" \
+  --approved-manifest-sha512 "${approved%% *}" >/dev/null
+[[ ! -e $qualified/bin ]] || fail 'manifest-only signing staged payloads beside the manifest'
+mkdir -- "$fixture_root/release" "$fixture_root/release-state/signatures"
+ln -s -- "$REPOSITORY_ROOT/scripts" "$fixture_root/scripts"
+for name in manifest.sig manifest.ml-dsa-87.sig ed25519-public-key.hex release-handoff.json; do
+  cp -- "$qualified/$name" "$fixture_root/release-state/signatures/$name"
+done
+cp -- "$qualified/ed25519-public-key.hex" "$fixture_root/release/runtime-pack-ed25519-public-key.hex"
+qualification_archive="$fixture_root/release-state/candidate/unsigned.tar"
+digests=$(runtime_artifact_digests "$qualification_archive")
+IFS=$'\t' read -r candidate_sha256 candidate_sha512 <<< "$digests"
+assembly_step=$(awk '
+  /^      - name: Authenticate the archive and assemble the signed pack$/ { selecting=1; next }
+  selecting && /^      - name:/ { exit }
+  selecting && /^        run: \|$/ { reading=1; next }
+  reading && /^          / { print substr($0, 11) }
+' "$workflow")
+test -n "$assembly_step" || fail 'missing runtime assembly step'
+reassemble() {
+  (
+    cd "$fixture_root"
+    CANDIDATE_SHA256="$candidate_sha256" CANDIDATE_SHA512="$1" \
+      PACK_PIN_B64="$(openssl base64 -A -in "$staging/pq.der")" RELEASE_STAGING="$fixture_root/release-state" \
+      GITHUB_RUN_ATTEMPT=1 GITHUB_OUTPUT="$fixture_root/assembly-output" \
+      bash --noprofile --norc -euo pipefail -c "$assembly_step"
+  )
+}
+if reassemble "$(printf '%0128d' 0)" >"$staging/detached-wrong-archive.log" 2>&1; then
+  fail 'runtime assembly accepted the wrong approved archive digest'
+fi
+[[ ! -e $fixture_root/release-state/source && ! -e $fixture_root/assembly-output ]] ||
+  fail 'runtime assembly wrote output for a mismatched archive'
+cp -- "$qualification_archive" "$fixture_root/retry.tar"
+detached_proof="$fixture_root/release-state/signatures/manifest.ml-dsa-87.sig"
+chmod u+w -- "$detached_proof"
+python3 - "$detached_proof" <<'PYTHON'
+from pathlib import Path
+import sys
+
+signature = Path(sys.argv[1])
+value = signature.read_bytes()
+signature.write_bytes(bytes([value[0] ^ 1]) + value[1:])
+PYTHON
+if reassemble "$candidate_sha512" >"$staging/detached-invalid-signature.log" 2>&1; then
+  fail 'runtime assembly accepted a changed detached signature'
+fi
+grep -Fq 'ML-DSA-87 signature is invalid' "$staging/detached-invalid-signature.log"
+[[ ! -e $fixture_root/assembly-output ]] || fail 'runtime assembly staged an invalid signed bundle'
+rm -rf -- "$fixture_root/release-state/source"
+mv -- "$fixture_root/retry.tar" "$qualification_archive"
+install -m 0400 -- "$qualified/manifest.ml-dsa-87.sig" "$detached_proof"
+reassemble "$candidate_sha512" >/dev/null
+grep -Fxq 'artifact=runtime-pack-signed-1' "$fixture_root/assembly-output"
+(
+  cd "$fixture_root/release-state/source/pack"
+  sha256sum --check --strict SHA256SUMS >/dev/null
+)
+pass 'detached signing requires approval and the assembled pack verifies both signatures'
+
 pages_public_key=$(tr -d '[:space:]' < "$current_pack/ed25519-public-key.hex")
 prior_release_name=runtime-pack-pages-prior-linux-x86_64
 prior_release_dir="$staging/prior-releases/$prior_release_name"
@@ -778,7 +855,6 @@ pages_site="$staging/pages-site"
   fail 'Pages staging omitted the current runtime pack'
 pass 'Pages staging preserves prior signed packs beside the current release'
 
-workflow="$REPOSITORY_ROOT/.github/workflows/runtime-pack-release.yml"
 awk '
   /^  [a-z-]+:$/ { job = $1; sub(/:$/, "", job) }
   /scripts\/install-pinned-openssl.sh / { openssl[job] = NR }
@@ -797,7 +873,7 @@ awk '
   /verify-linux-rootfs/ && /--runner-lock "\$runner_lock"/ { linux_disks = NR }
   /verify-runtime-image-provenance.sh/ { provenance = NR }
   /verify-runner-images.py verify-pack[[:space:]]/ { contents = NR }
-  /name: Revalidate, sign, and stage/ { signing = NR }
+  /name: Sign and verify the approved manifest/ { signing = NR }
   END { exit !(runner_lock > 0 && linux_disks > runner_lock && provenance > linux_disks &&
                contents > provenance && signing > contents) }
 ' "$workflow" || fail 'protected signing must verify provenance, Linux guest disks and packaged runner bytes'
@@ -994,7 +1070,7 @@ grep -Fq 'release/runtime-pack-ed25519-public-key.hex' "$workflow" ||
   fail 'runtime-pack workflow does not compare against the source-controlled public key'
 grep -Fq -- '--json databaseId,isImmutable' "$workflow" ||
   fail 'runtime-pack workflow does not verify its published release is immutable'
-grep -Fq 'needs: [validate-candidate, sign-runtime-pack]' "$workflow" ||
+grep -Fq 'needs: [validate-candidate, qualify-runtime-pack, sign-runtime-pack, assemble-runtime-pack]' "$workflow" ||
   fail 'release publication is not ordered after validation and protected signing'
 grep -Fq 'needs: [validate-candidate, verify-darwin-runtime]' "$workflow" ||
   fail 'protected signing does not depend on the native verification job'
@@ -1192,10 +1268,10 @@ grep -Fq 'test "$SOURCE_SHA" = "$WORKFLOW_SHA"' "$workflow" ||
   fail 'protected runtime-pack release does not bind source to the dispatched workflow'
 grep -Fq 'approval_b64:' "$workflow" ||
   fail 'protected runtime-pack release accepts an unsigned approval request'
-[[ $(grep -Fc 'scripts/runtime-pack-approval.sh verify' "$workflow") -eq 2 ]] ||
-  fail 'runtime-pack signing and publication do not both verify approval'
+[[ $(grep -Fc 'scripts/runtime-pack-approval.sh verify' "$workflow") -eq 3 ]] ||
+  fail 'qualification, signing and publication do not each verify independent approval'
 [[ $(grep -Fc 'sha512sum --check --strict' "$workflow") -eq 2 ]] ||
-  fail 'runtime-pack signing does not check the approved archive SHA-512'
+  fail 'qualification and assembly do not both check the approved archive SHA-512'
 grep -Fq 'candidate_run_id:' "$workflow" ||
   fail 'runtime-pack release does not require an immutable staging run ID'
 grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
@@ -1205,7 +1281,7 @@ grep -Fq 'stage-runtime-pack-candidate.yml' "$workflow" ||
 grep -Fq 'run-id: ${{ inputs.candidate_run_id }}' "$workflow" ||
   fail 'runtime-pack release does not download from the exact staging run'
 [[ $(grep -Fc 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093' \
-  "$workflow") -eq 3 ]] || fail 'runtime-pack release does not pin all artifact downloads'
+  "$workflow") -eq 6 ]] || fail 'runtime-pack release does not pin all artifact downloads'
 awk '
   /^  validate-candidate:/ { validating = 1; next }
   /^  [a-z-]+:/ { validating = 0 }
@@ -1214,53 +1290,71 @@ awk '
   END { exit !(native && !permission) }
 ' "$workflow" || fail 'runtime-pack source validation must use a read-only hosted ARM64 runner'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 1 ]] ||
-  fail 'runtime-pack signing must use the dedicated ARM64 release lane'
+  fail 'candidate qualification must use the dedicated ARM64 release lane'
+awk '
+  /^  [a-z-]+:/ { job=$1 }
+  job == "qualify-runtime-pack:" && /runs-on:.*runtime-pack-release/ { qualifier=1 }
+  job == "qualify-runtime-pack:" && /environment:|: write/ { privileged=1 }
+  job == "sign-runtime-pack:" && /runs-on: ubuntu-24.04-arm/ { hosted=1 }
+  job == "sign-runtime-pack:" && /environment: runtime-release/ { protected=1 }
+  job == "sign-runtime-pack:" && /needs: qualify-runtime-pack/ { depends=1 }
+  job == "sign-runtime-pack:" && /docker|GH_TOKEN:|packages:|: write|candidate\.tar/ { privileged=1 }
+  job == "sign-runtime-pack:" && /QUALIFIED_MANIFEST_SHA512/ { qualified_hash++ }
+  /secrets\.MITOSU_RUNTIME_PACK_.*SIGNING_KEY_PEM/ {
+    key_count++
+    if (job != "sign-runtime-pack:") leaked=1
+  }
+  job == "assemble-runtime-pack:" && /needs: \[validate-candidate, qualify-runtime-pack, sign-runtime-pack\]/ { assembly=1 }
+  job == "assemble-runtime-pack:" && /environment:|: write|GH_TOKEN:/ { privileged=1 }
+  END { exit !(qualifier && hosted && protected && depends && assembly &&
+               qualified_hash == 2 && key_count == 2 && !leaked && !privileged) }
+' "$workflow" || fail 'production signing keys must stay in the read-only hosted signer after qualification'
 # shellcheck disable=SC2016
 grep -Fq 'publisher_labels: ${{ steps.publisher.outputs.labels }}' "$workflow" ||
-  fail 'runtime-pack signing does not expose its publisher selection'
+  fail 'candidate qualification does not expose its publisher selection'
 # shellcheck disable=SC2016
-grep -Fq 'runs-on: ${{ fromJSON(needs.sign-runtime-pack.outputs.publisher_labels) }}' "$workflow" ||
-  fail 'runtime-pack publication does not use the signer-selected runner'
+grep -Fq 'runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}' "$workflow" ||
+  fail 'runtime-pack publication does not use the qualification-selected runner'
 publisher_selection=$(awk '
-  /^      - name: Select publisher for the signed bundle$/ { selecting=1; next }
+  /^      - name: Select publisher for the qualified bundle$/ { selecting=1; next }
   selecting && /^      - name:/ { exit }
   selecting && /^        run: \|$/ { reading=1; next }
   reading && /^          / { print substr($0, 11) }
 ' "$workflow")
 test -n "$publisher_selection" || fail 'missing runtime publisher selection'
 publication_root="$staging/publisher-selection"
-mkdir -p -- "$publication_root/release-output"
+mkdir -p -- "$publication_root/release-input/extracted/pack"
 select_publisher() {
   : > "$publication_root/output"
   MITOSU_BUILD_ROOT="$publication_root" GITHUB_OUTPUT="$publication_root/output" \
     bash --noprofile --norc -euo pipefail -c "$publisher_selection"
 }
-truncate -s 1073741824 "$publication_root/release-output/asset-a"
-truncate -s 1073741824 "$publication_root/release-output/asset-b"
+truncate -s 1073741824 "$publication_root/release-input/extracted/pack/asset-a"
+truncate -s 1073741824 "$publication_root/release-input/extracted/pack/asset-b"
 select_publisher
 grep -Fxq 'labels=["ubuntu-24.04-arm"]' "$publication_root/output" ||
-  fail 'a 2 GiB signed bundle does not select hosted ARM64'
-truncate -s 1073741825 "$publication_root/release-output/asset-b"
+  fail 'a 2 GiB qualified bundle does not select hosted ARM64'
+truncate -s 1073741825 "$publication_root/release-input/extracted/pack/asset-b"
 select_publisher
 grep -Fxq 'labels=["self-hosted","Linux","ARM64","runtime-pack-publish"]' "$publication_root/output" ||
   fail 'a large signed bundle does not select the dedicated ARM64 publisher'
-truncate -s 2147483648 "$publication_root/release-output/asset-b"
+truncate -s 2147483648 "$publication_root/release-input/extracted/pack/asset-b"
 if select_publisher; then
   fail 'an asset at the GitHub per-file limit reached runner selection'
 fi
 [[ ! -s $publication_root/output ]] || fail 'invalid asset selected a publisher'
-pass 'runtime publisher selects hosted ARM64 for small signed bundles and preserves large bundle capacity'
+pass 'runtime publisher selects hosted ARM64 for small qualified bundles and preserves large bundle capacity'
 if grep -Fq 'runs-on: [self-hosted, Linux, X64]' "$workflow"; then
   fail 'protected runtime-pack workflow still targets the lossy x86_64 lane'
 fi
 [[ $(grep -Fc 'scripts/install-pinned-gh.sh' "$workflow") -eq 2 ]] ||
-  fail 'runtime-pack signing and publication do not install the pinned GitHub CLI'
+  fail 'qualification and publication do not install the pinned GitHub CLI'
 grep -Fq 'packages+=(docker.io)' "$workflow" ||
-  fail 'runtime-pack signing does not provision Docker on a bare runner'
+  fail 'candidate qualification does not provision Docker on a bare runner'
 # The workflow shell expression must remain literal here.
 # shellcheck disable=SC2016
 grep -Fq 'sudo setfacl -m "u:$(id -un):rw" /var/run/docker.sock' "$workflow" ||
-  fail 'runtime-pack signing does not grant access to its Docker socket'
+  fail 'candidate qualification does not grant access to its Docker socket'
 if grep -Fq 'actions/deploy-pages@' "$workflow"; then
   fail 'new Release asset publication would replace historical Pages downloads'
 fi
@@ -1567,13 +1661,13 @@ fi
 # shellcheck disable=SC2016
 {
   [[ $(grep -Fc './scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock"' "$workflow") -eq 2 ]] ||
-    fail 'the release signer and publisher must both authenticate the runner lock'
+    fail 'the qualifier and publisher must both authenticate the runner lock'
   grep -Fq 'verify-pack "$pack" --runner-lock "$runner_lock"' "$workflow" ||
     fail 'workload byte verification must use the authenticated runner lock'
   grep -Fq 'verify-pack-runner-lock "$pack" --runner-lock "$runner_lock"' "$workflow" ||
     fail 'release publication must check workloads against the authenticated runner lock'
 }
-pass 'both protected jobs use the independently authenticated runner lock'
+pass 'qualification and publication use the independently authenticated runner lock'
 # shellcheck disable=SC2016
 grep -Fq 'readelf --program-headers --wide "$sandbox"' "$control_workflow" ||
   fail 'OpenShell sandbox must inspect ELF program headers'

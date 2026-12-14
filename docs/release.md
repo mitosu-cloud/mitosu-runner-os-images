@@ -170,7 +170,7 @@ perform the same filesystem qualification during assembly.
 For a local runner rehearsal, supply `--runner-lock /path/to/runner-candidate.json`
 after verifying that lock against the staged OCI archive.
 
-Set `target_os` to `linux` for AMD64 or ARM64. The protected job runs
+Set `target_os` to `linux` for AMD64 or ARM64. The qualification job runs
 `verify-linux-rootfs /path/to/pack --runner-lock /path/to/verified-runner.json`
 with the independently authenticated runner lock. It reads each ext4 image
 without mounting it, checks the signed binding and marker, and verifies
@@ -279,7 +279,7 @@ to the download step. Pass both reviewed digests as `candidate_sha256` and
 `candidate_sha512`. Staging on a fresh GitHub-hosted Linux ARM64 runner checks
 the declared length and both digests before uploading the exact bytes as a
 one-day, uncompressed Actions artifact. Both digests are part of the artifact
-name, and the signer selects it from the exact approved staging run.
+name. Qualification and assembly select it from the exact approved staging run.
 Retain the draft on failure and remove it after the final runtime release
 succeeds.
 
@@ -290,9 +290,9 @@ approval, and the explicit GitHub Release download directory URL for that tag.
 The protected workflow requires schema 4, flat compressed source paths, and
 individual payloads below 2 GiB. A read-only GitHub-hosted Linux ARM64 job
 validates the reviewed source, release inputs and repository tests first.
-After environment approval, the protected job validates candidate bytes
-and OCI provenance before the signing step receives the private key. It rejects path
-traversal, links, special files, undeclared files, size or mode mismatches,
+The read-only qualification job checks candidate bytes and OCI provenance
+on the dedicated ARM64 runner. It rejects path traversal, links, special
+files, undeclared files, size or mode mismatches,
 mutable or local OCI references, missing `openshell_driver_vm`, missing
 OpenShell control images, and missing attested `ubuntu-26.04-node` or
 `ubuntu-26.04-python` images for the selected guest architecture.
@@ -313,22 +313,26 @@ allowed by both `runtime-release` environments. Producers verify their own
 attestations against the workflow path and exact workflow revision before
 emitting a release report.
 
-The protected job checks SHA-256 and SHA-512 of the staged candidate archive.
-It verifies an independent ML-DSA-87 approval over those digests, the exact
-manifest bytes through SHA-512, the release tag, the source commit and the
-candidate staging run ID. This binds the approved OCI references and their
-workload attestations. The job validates the extracted pack and verifies OCI
-provenance before the signing step receives its private keys. The publisher
-verifies the same approval against the manifest in the signed bundle before
-attesting or uploading it.
-It signs and stages the exact signed manifest, signature, public handoff and
-compressed payloads. The signing job uses the dedicated ARM64 release runner.
-The publisher uses GitHub-hosted Ubuntu ARM64 for signed bundles through 2 GiB
-in total. Larger bundles use the dedicated ARM64 publisher. Each asset must
-still fit the GitHub per-file limit. The final job authenticates the manifest
-with both approved public keys before validating the file inventory or
-decompressing artifacts.
-It regenerates `SHA256SUMS` from its private copy for GitHub attestation.
+Qualification checks SHA-256 and SHA-512 of the staged candidate archive.
+It verifies an independent ML-DSA-87 approval binding both archive digests,
+the manifest SHA-512, the release tag, the source revision and the staging
+run ID. It checks the approved workload image and guest filesystem contents,
+then stages the qualified manifest.
+
+After approval in the protected release environment, a fresh GitHub-hosted
+Ubuntu ARM64 signer downloads that manifest and verifies the independent
+approval again. Both signing keys sign the same approved manifest bytes.
+The signing job uploads the two detached signatures, the public Ed25519
+pin and the release handoff.
+
+A read-only assembly job verifies both original archive digests, installs
+the detached signatures and verifies the complete pack. Assembly and
+publication use hosted Ubuntu ARM64 for qualified payloads through 2 GiB
+in total. Larger payloads use the dedicated ARM64 publisher. Each asset
+must fit the GitHub per-file limit. The reassembled bundle is retained
+for publication retries. The publisher verifies approval, the runner-lock
+proof and both manifest signatures before publishing. It regenerates
+`SHA256SUMS` from its private copy for GitHub attestation.
 After signature, approval and inventory verification, it generates a private
 SHA-512 inventory covering every release asset, including `SHA256SUMS`.
 The handoff must name the approved release URL. The publisher checks GitHub's
