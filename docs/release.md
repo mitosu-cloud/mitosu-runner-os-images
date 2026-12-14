@@ -30,7 +30,9 @@ with the release Dockerfiles, compares the image contents to the staged
 binaries, and runs each packaged executable with networking disabled.
 The workflow runs on pull requests that change the lock or control image
 workflows and uses read-only permissions. Protected publication repeats the
-TLS and packaging checks on its own runners and verifies registry digests.
+TLS and packaging checks on the same native GitHub-hosted Linux runner
+types and verifies registry digests. The index publisher runs on hosted
+Linux AMD64. Both jobs require approval in the protected release environment.
 
 ## Runtime-pack release contract
 

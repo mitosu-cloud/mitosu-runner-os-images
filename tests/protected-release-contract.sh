@@ -963,6 +963,21 @@ awk '
                publish < readback && readback < compare && !tag_write) }
 ' "$control_workflow" || fail 'control images must verify executable bytes before running and read back the tested indexes'
 pass 'control image indexes are qualified by digest before publication'
+preflight_workflow="$REPOSITORY_ROOT/.github/workflows/runtime-control-tls.yml"
+native_control_runners() {
+  awk '/- architecture: / { architecture = $3 } /^[[:space:]]+runner: / { print architecture, $2 }' "$1"
+}
+[[ $(native_control_runners "$control_workflow") == $'amd64 ubuntu-24.04\narm64 ubuntu-24.04-arm' &&
+   $(native_control_runners "$control_workflow") == "$(native_control_runners "$preflight_workflow")" ]] ||
+  fail 'protected control builds must use the native runners qualified by preflight'
+grep -Fq 'amd64:x86_64|arm64:aarch64)' "$control_workflow" ||
+  fail 'protected control builds must check their native architecture'
+pass 'protected control builds use the preflight runner architectures'
+awk '
+  /^      - name:/ { provenance = ($0 == "      - name: Verify provenance and finalize report") }
+  /^[[:space:]]+GH_TOKEN:/ { count++; scoped += provenance }
+  END { exit !(count == 1 && scoped == 1) }
+' "$control_workflow" || fail 'OpenShell shell token must be scoped to provenance verification'
 gh_installer="$REPOSITORY_ROOT/scripts/install-pinned-gh.sh"
 release_uploader="$REPOSITORY_ROOT/scripts/upload-runtime-pack-release.sh"
 release_public_key="$REPOSITORY_ROOT/release/runtime-pack-ed25519-public-key.hex"
@@ -1284,10 +1299,13 @@ grep -Fq 'dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c' "$con
   fail 'OpenShell publication does not pin its rustup bootstrap action'
 [[ $(grep -Fc 'cache-binary: false' "$control_workflow") -eq 2 ]] ||
   fail 'OpenShell publication allows setup-buildx to use GitHub cache storage'
-grep -Fq 'packages+=(docker.io)' "$control_workflow" ||
-  fail 'OpenShell publication does not provision Docker on a bare self-hosted runner'
-# The workflow shell expression must remain literal here.
-# shellcheck disable=SC2016
-grep -Fq 'sudo setfacl -m "u:$(id -un):rw" /var/run/docker.sock' "$control_workflow" ||
-  fail 'OpenShell publication does not grant the runner access to its Docker socket'
+awk '
+  /name: Verify the native build runner/ { native = NR }
+  /docker version/ { docker_ready = NR }
+  /name: Read the reviewed control image revision/ { source = NR }
+  END { exit !(native && native < docker_ready && docker_ready < source) }
+' "$control_workflow" || fail 'OpenShell publication must verify Docker on the native hosted runner'
+if grep -Eq 'docker\.io\)|setfacl|systemctl start docker' "$control_workflow"; then
+  fail 'OpenShell publication must leave the hosted runner Docker service configuration intact'
+fi
 pass 'protected workflows isolate signing and pin GitHub provenance actions'

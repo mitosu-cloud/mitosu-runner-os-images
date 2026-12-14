@@ -37,19 +37,29 @@ jobs:
       matrix:
         include:
           - architecture: amd64
-            runner: [self-hosted, Linux, X64]
+            runner: ubuntu-24.04
             gnu_target: x86_64-unknown-linux-gnu
             musl_target: x86_64-unknown-linux-musl
           - architecture: arm64
-            runner: [self-hosted, Linux, ARM64]
+            runner: ubuntu-24.04-arm
             gnu_target: aarch64-unknown-linux-gnu
             musl_target: aarch64-unknown-linux-musl
     env:
       CARGO_INCREMENTAL: "0"
-      CARGO_TARGET_DIR: /tmp/openshell-target
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      CARGO_PROFILE_TEST_DEBUG: "0"
       OPENSHELL_IMAGE_TAG: ${{ inputs.release_tag }}
     steps:
+      - name: Verify the native build runner
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          case "$ARCHITECTURE:$(uname -m)" in
+            amd64:x86_64|arm64:aarch64) ;;
+            *) echo "Control images require a native $ARCHITECTURE runner" >&2; exit 1 ;;
+          esac
+          printf 'CARGO_TARGET_DIR=%s/openshell-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          docker version
+
       - name: Read the reviewed control image revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,22 +103,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            build-essential ca-certificates cmake file musl-tools pkg-config
-
-      - name: Prepare local container engine
-        run: |
-          packages=(acl)
-          if ! command -v docker >/dev/null 2>&1; then
-            packages+=(docker.io)
-          fi
-          sudo apt-get install --yes --no-install-recommends "${packages[@]}"
-          sudo systemctl start docker
-          test -S /var/run/docker.sock
-          sudo setfacl -m "u:$(id -un):rw" /var/run/docker.sock
-          docker version
-
-      # CARGO_TARGET_DIR is persistent on these self-hosted workers. Do not
-      # upload compiler caches to GitHub Actions storage.
+            binutils build-essential ca-certificates cmake file musl-tools pkg-config
 
       - name: Verify managed gateway and sandbox TLS
         run: bash scripts/verify-runtime-control-tls.sh
@@ -118,6 +113,7 @@ jobs:
           GNU_TARGET: ${{ matrix.gnu_target }}
           MUSL_TARGET: ${{ matrix.musl_target }}
         run: |
+          cargo +1.95.0 clean --profile dev
           source_revision=$(git rev-parse HEAD)
           version=$(cargo +1.95.0 metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "openshell-core").version')
           export OPENSHELL_GIT_VERSION="${version}+g${source_revision}"
@@ -263,7 +259,7 @@ jobs:
   publish-index:
     name: Publish immutable multi-architecture indexes
     needs: build
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: runtime-release
     permissions:
@@ -271,8 +267,6 @@ jobs:
       contents: read
       id-token: write
       packages: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Validate immutable inputs
         env:
@@ -432,6 +426,7 @@ jobs:
 
       - name: Verify provenance and finalize report
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPORT_PATH: ${{ steps.report.outputs.path }}
           SUPERVISOR_ATTESTATION_ID: ${{ steps.supervisor-provenance.outputs.attestation-id }}
           SUPERVISOR_ATTESTATION_URL: ${{ steps.supervisor-provenance.outputs.attestation-url }}
