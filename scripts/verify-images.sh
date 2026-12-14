@@ -68,7 +68,7 @@ source_runner_sha256=$(run_podman run --rm --network none --read-only \
 [[ $final_runner_sha256 == "$source_runner_sha256" ]] ||
   die 'installed runner does not match the declared source image'
 
-run_podman save --format oci-archive --output "$archive_path" "$image_reference" >/dev/null
+run_podman save --format oci-archive "$image_reference" > "$archive_path"
 tar -xf "$archive_path" -C "$layout_directory"
 manifest_digest=$(jq -r '.manifests[0].digest' "$layout_directory/index.json")
 manifest_path="$layout_directory/blobs/sha256/${manifest_digest#sha256:}"

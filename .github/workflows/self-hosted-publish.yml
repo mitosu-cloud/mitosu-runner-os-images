@@ -122,8 +122,7 @@ jobs:
           stage="$RUNNER_TEMP/staged/native-workload-$TARGET_ARCH"
           mkdir -p "$stage"
           archive="$stage/image.oci.tar"
-          run_podman save --format oci-archive --output "$archive" "$image"
-          sudo chown "$(id -u):$(id -g)" "$archive"
+          run_podman save --format oci-archive "$image" > "$archive"
           config=$(jq -er '.local_image_digest' "$MITOSU_BUILD_ROOT/reports/$image_id-$TARGET_ARCH-build.json")
           archive_sha256=$(sha256sum "$archive")
           archive_sha512=$(sha512sum "$archive")
