@@ -295,8 +295,16 @@ mkdir -p "$qualified"
 cp -R "$REPOSITORY_ROOT/scripts" "$REPOSITORY_ROOT/schemas" "$REPOSITORY_ROOT/locks" "$qualified/"
 control_lock="$qualified/locks/openshell.json"
 write_control_lock() {
-  jq -n --arg revision "$1" --arg supervisor "$2" --arg sandbox "$3" \
-    '{source_revision:$revision,release:{source_revision:$revision,images:{supervisor:{index_digest:$supervisor},sandbox:{index_digest:$sandbox}}}}' >"$control_lock"
+  jq -n --arg revision "$1" --arg supervisor "$2" --arg sandbox "$3" '
+    def image($name; $digest; $a; $b):
+      ("ghcr.io/mitosu-cloud/openshell-" + $name) as $repository
+      | {$repository, index_digest:$digest, index_reference:($repository + "@" + $digest),
+         manifests:{amd64:("sha256:" + $a * 64), arm64:("sha256:" + $b * 64)},
+         provenance:{type:"github-build-provenance", attestation_id:("test-" + $name)}};
+    {source_revision:$revision, release:{schema_version:1, release_tag:"test-images", source_revision:$revision,
+      images:{supervisor:image("supervisor"; $supervisor; "2"; "3"),
+              sandbox:image("sandbox"; $sandbox; "4"; "5")}}}
+  ' >"$control_lock"
 }
 require_control_failure() {
   if "$qualified/scripts/validate-production-runtime-pack.sh" --pack-dir "$pack" >"$staging/control.log" 2>&1; then
@@ -321,6 +329,22 @@ require_control_failure 'different supervisor image' 'differs from the qualified
 write_control_lock "$source_commit" "$supervisor_digest" "$supervisor_digest"
 require_control_failure 'different sandbox image' 'differs from the qualified sandbox image'
 write_control_lock "$source_commit" "$supervisor_digest" "$sandbox_digest"
+cp "$control_lock" "$staging/complete-control.json"
+for edit in 'del(.release.images.supervisor.manifests)' \
+            '.release.images.sandbox.manifests.arm64 = .release.images.sandbox.manifests.amd64' \
+            'del(.release.images.sandbox.provenance)' \
+            '.release.images.supervisor.index_reference = .release.images.sandbox.index_reference' \
+            '.release.images.supervisor.repository = .release.images.sandbox.repository' \
+            '.release.release_tag = "../unreviewed"' '.release.schema_version = true'; do
+  jq "$edit" "$staging/complete-control.json" >"$control_lock"
+  if python3 "$qualified/scripts/verify-openshell-lock.py" --allow-pending >/dev/null 2>&1; then
+    fail "accepted a malformed nonempty lock: $edit"
+  fi
+done
+jq 'del(.release.images.sandbox.manifests.arm64)' "$staging/complete-control.json" >"$control_lock"
+require_control_failure 'incomplete release report' 'expected distinct sandbox AMD64 and ARM64 image digests'
+cp "$staging/complete-control.json" "$control_lock"
+pass 'only a pending or complete OpenShell report passes source validation and signing requires a complete report'
 cp "$pack/manifest.json" "$staging/current-manifest.json"
 chmod u+w "$pack/manifest.json"
 jq '.openshell_source_revision = "2222222222222222222222222222222222222222"' "$staging/current-manifest.json" >"$pack/manifest.json"
@@ -916,16 +940,21 @@ case "$4" in
 esac
 image=${4#ghcr.io/mitosu-cloud/openshell-}
 component=${image%@*}
-amd64="sha256:$(printf '%064d' 2)"
-arm64="sha256:$(printf '%064d' 3)"
+case "$component" in
+  supervisor) index=a; x86=2; arm=3 ;;
+  sandbox) index=b; x86=4; arm=5 ;;
+  *) exit 1 ;;
+esac
+amd64="sha256:$(printf '%064d' 0 | tr 0 "$x86")"
+arm64="sha256:$(printf '%064d' 0 | tr 0 "$arm")"
 if [[ $5 == --raw ]]; then
-  [[ $# -eq 5 && $4 == *@sha256:"$(printf '%064d' 1)" ]]
+  [[ $# -eq 5 && $4 == *@sha256:"$(printf '%064d' 0 | tr 0 "$index")" ]]
   if [[ ${FIXTURE_CONTROL_LAYOUT:-} == repeated ]]; then arm64=$amd64; fi
   jq -n --arg amd64 "$amd64" --arg arm64 "$arm64" --arg layout "${FIXTURE_CONTROL_LAYOUT:-}" '
     {schemaVersion:2, mediaType:"application/vnd.oci.image.index.v1+json",
      manifests: ([{platform:{os:"linux",architecture:"amd64"}, digest:$amd64},
                   {platform:{os:"linux",architecture:"arm64"}, digest:$arm64}]
-                | if $layout == "single" then .[:1] else . end
+                | if $layout == "single" then .[:1] elif $layout == "reverse" then reverse else . end
                 | map(. + {mediaType:"application/vnd.oci.image.manifest.v1+json"}))}
   '
 else
@@ -950,18 +979,60 @@ fixture_provenance_calls="$staging/provenance-calls"
 provenance_manifest="$staging/provenance-fixture/manifest.json"
 digest=$(printf '%064d' 1)
 provenance_revision=$(jq -er '.source_revision' "$REPOSITORY_ROOT/locks/openshell.json")
-jq -n --arg digest "$digest" --arg revision "$provenance_revision" '
-  {openshell_source_revision: $revision, oci_images: (["runner-os", "openshell-supervisor", "openshell-sandbox"]
-    | map({reference: ("ghcr.io/mitosu-cloud/" + . + "@sha256:" + $digest)}))}
-' > "$provenance_manifest"
+write_control_lock "$provenance_revision" "$supervisor_digest" "$sandbox_digest"
+jq -n --arg digest "$digest" --slurpfile lock "$control_lock" '
+  {openshell_source_revision:$lock[0].source_revision, oci_images:
+    ([{reference:("ghcr.io/mitosu-cloud/runner-os@sha256:" + $digest)}]
+     + [$lock[0].release.images[] | {reference:.index_reference}])}
+' >"$provenance_manifest"
+fixture_verifier="$staging/qualified-source/scripts/verify-runtime-image-provenance.sh"
 run_provenance_fixture() {
+  if [[ $# -eq 0 ]]; then set -- "$staging/provenance-fixture"; fi
   PATH="$staging/provenance-bin:$PATH" FIXTURE_PROVENANCE_CALLS="$fixture_provenance_calls" \
-    FIXTURE_CONTROL_REVISION="$provenance_revision" \
-    "$REPOSITORY_ROOT/scripts/verify-runtime-image-provenance.sh" "$staging/provenance-fixture"
+    FIXTURE_CONTROL_REVISION="$provenance_revision" "$fixture_verifier" "$@"
 }
 run_provenance_fixture || fail 'approved producer provenance was rejected'
 [[ $(wc -l < "$fixture_provenance_calls") -eq 4 ]] ||
   fail 'producer provenance verification did not check each image and the alternate control workflow'
+cp "$control_lock" "$staging/expected-lock.json"
+jq '.release' "$control_lock" >"$staging/report.json"
+jq '.release = null' "$staging/expected-lock.json" >"$control_lock"
+cp "$control_lock" "$staging/pending-lock.json"
+if run_provenance_fixture >"$staging/provenance.log" 2>&1; then
+  fail 'accepted a pending lock during pack qualification'
+fi
+FIXTURE_CONTROL_LAYOUT=reverse run_provenance_fixture --control-report "$staging/report.json" >"$staging/proposed.json"
+cmp "$control_lock" "$staging/pending-lock.json" || fail 'report verification wrote to the source lock'
+jq -e --slurpfile expected "$staging/expected-lock.json" '. == $expected[0]' "$staging/proposed.json" >/dev/null ||
+  fail 'report verification changed the tested digests'
+for edit in '.source_revision = "2222222222222222222222222222222222222222"' \
+            '.images.sandbox.manifests.arm64 = .images.supervisor.manifests.arm64' \
+            'del(.images.supervisor.provenance.attestation_id)'; do
+  jq "$edit" "$staging/report.json" >"$staging/invalid.json"
+  if run_provenance_fixture --control-report "$staging/invalid.json" >"$staging/rejected.json" 2>/dev/null ||
+       [[ -s $staging/rejected.json ]]; then
+    fail "produced a lock from an invalid report: $edit"
+  fi
+done
+if FIXTURE_PROVENANCE_ALLOWED=false run_provenance_fixture --control-report "$staging/report.json" \
+     >"$staging/rejected.json" 2>/dev/null || [[ -s $staging/rejected.json ]]; then
+  fail 'produced a lock without verified build provenance'
+fi
+cp "$staging/proposed.json" "$control_lock"
+pass 'report review emits the proposed lock only after both indexes and their provenance pass'
+for pair in supervisor/amd64 supervisor/arm64 sandbox/amd64 sandbox/arm64; do
+  jq --arg pair "$pair" '
+    ($pair | split("/")) as $id
+    | .release.images[$id[0]].manifests[$id[1]] = ("sha256:" + "9" * 64)
+  ' "$staging/proposed.json" >"$control_lock"
+  if run_provenance_fixture >"$staging/provenance.log" 2>&1; then
+    fail "accepted a different tested manifest for $pair"
+  fi
+  grep -Fq "linux/${pair#*/} control image differs from the tested manifest" "$staging/provenance.log" ||
+    fail "rejected $pair for an unrelated reason"
+done
+cp "$staging/proposed.json" "$control_lock"
+pass 'both architectures of each control index must match the smoke-tested digests'
 for stale in supervisor/amd64 sandbox/arm64; do
   if FIXTURE_CONTROL_STALE="$stale" run_provenance_fixture >"$staging/provenance.log" 2>&1; then
     fail "accepted an attested $stale from a different OpenShell revision"

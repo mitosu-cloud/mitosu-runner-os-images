@@ -93,13 +93,31 @@ must be below GitHub's 2 GiB per-file limit.
 
 The protected control-image workflow builds only the OpenShell revision in `locks/openshell.json`. Keep this revision aligned with the daemon's fork pin. The workflow tests the gateway and sandbox authentication paths on both Linux architectures, pulls each image by digest, and verifies its platform, source label, entrypoint, non-root user, and exact staged executable bytes before running its version command. The workflow runs both components with networking disabled and a read-only filesystem. It records the tested digests with the source revision, release identifier, and architecture. The workflows push each architecture manifest by digest. The publisher validates both proposed indexes against the smoke-test records before pushing either index by digest. It then fetches each index and compares its exact bytes before issuing the release report. The input and report field `release_tag` identify the report. Pull the images using its `index_reference` values.
 
-After verifying the release report and its image attestations, place the report JSON under `release` in the lock. Pack signing matches the driver provenance and the report's source revision to `source_revision`, then compares both OCI references to the corresponding reported index digests. Supply this revision with `--openshell-source-revision` when assembling the pack. The daemon checks the signed revision before accepting the pack or reopening it from its cache. Set `release` to `null` when selecting a new source revision. Signing resumes once the matching report is reviewed.
+Set `release` to `null` when selecting a new source revision. The repository
+checks accept this pending state. Production signing requires the full report
+for that revision. Download the report from the reviewed publication run.
+With GitHub CLI and Docker Buildx available, prepare a candidate lock in a
+separate file.
 
-Before runtime signing, verify both control image indexes against the approved
-publication workflows. The release check reads the Linux AMD64 and ARM64
-configurations by digest and requires each to identify the Mitosu OpenShell
-repository and the exact locked revision. Each index must contain distinct
-manifests for those two platforms.
+```sh
+scripts/verify-runtime-image-provenance.sh --control-report report.json > proposed-lock.json
+diff -u locks/openshell.json proposed-lock.json
+```
+
+The verifier checks both index references, verifies GitHub build provenance
+by digest and matches each Linux AMD64 and ARM64 manifest to the digest
+tested by the producer. It reads the child configurations by digest and
+checks the platform, OpenShell repository and source revision. The command
+prints the proposed lock only after both components pass. Compare the report
+tag and attestation links with the reviewed workflow run before committing
+the proposed contents to `locks/openshell.json`. The links are review aids.
+The verifier establishes provenance independently through GitHub.
+
+Supply the locked revision with `--openshell-source-revision` when assembling
+the pack. Before signing, qualification matches the embedded driver revision
+and both pack references to the reviewed lock and repeats the registry and
+provenance checks. The daemon checks the signed revision before accepting
+the pack or reopening it from its cache.
 
 Production OpenShell packs must also contain
 `openshell_driver_vm_provenance`. Protected validation requires provenance
