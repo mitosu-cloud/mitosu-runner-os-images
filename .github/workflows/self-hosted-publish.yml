@@ -53,7 +53,7 @@ defaults:
 jobs:
   build:
     name: Build and verify (${{ matrix.architecture }})
-    runs-on: ${{ matrix.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: [self-hosted, Linux, "${{ matrix.architecture == 'arm64' && 'ARM64' || 'X64' }}", isolated-public-ci]
     permissions:
       contents: read
       packages: read
@@ -183,7 +183,7 @@ jobs:
   publish:
     if: ${{ !inputs.verify_only }}
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, runtime-image-publish]
     timeout-minutes: 90
     environment: runtime-release
     permissions:

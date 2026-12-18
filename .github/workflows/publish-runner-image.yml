@@ -30,7 +30,7 @@ defaults:
 
 jobs:
   publish:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, runtime-image-publish]
     timeout-minutes: 30
     environment: runtime-release
     permissions:
@@ -111,7 +111,7 @@ jobs:
 
   verify-pull:
     needs: publish
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, runtime-image-publish]
     timeout-minutes: 15
     permissions:
       contents: read

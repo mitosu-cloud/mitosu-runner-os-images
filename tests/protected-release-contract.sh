@@ -1110,11 +1110,16 @@ awk '
                publish < readback && readback < compare && !tag_write) }
 ' "$control_workflow" || fail 'control images must verify executable bytes before running and read back the tested indexes'
 pass 'control image indexes are qualified by digest before publication'
+for definition in "$REPOSITORY_ROOT"/.github/workflows/*.yml; do
+  awk '/^[[:space:]]*runs-on:/ && !/runs-on: \[self-hosted, / { exit 1 }' "$definition" ||
+    fail "workflow must explicitly select self-hosted workers: $definition"
+done
+pass 'every job requires a self-hosted runner'
 preflight_workflow="$REPOSITORY_ROOT/.github/workflows/runtime-control-tls.yml"
 native_control_runners() {
   awk '/- architecture: / { architecture = $3 } /^[[:space:]]+runner: / { print architecture, $2 }' "$1"
 }
-[[ $(native_control_runners "$control_workflow") == $'amd64 ubuntu-24.04\narm64 ubuntu-24.04-arm' &&
+[[ $(native_control_runners "$control_workflow") == $'amd64 X64\narm64 ARM64' &&
    $(native_control_runners "$control_workflow") == "$(native_control_runners "$preflight_workflow")" ]] ||
   fail 'protected control builds must use the native runners qualified by preflight'
 grep -Fq 'amd64:x86_64|arm64:aarch64)' "$control_workflow" ||
@@ -1356,17 +1361,17 @@ grep -Fq 'run-id: ${{ inputs.candidate_run_id }}' "$workflow" ||
 awk '
   /^  validate-candidate:/ { validating = 1; next }
   /^  [a-z-]+:/ { validating = 0 }
-  validating && /runs-on: ubuntu-24.04-arm/ { native = 1 }
+  validating && /runs-on: \[self-hosted, Linux, ARM64, runtime-pack-verify\]$/ { native = 1 }
   validating && /(environment:|GH_TOKEN:|: write)/ { permission = 1 }
   END { exit !(native && !permission) }
-' "$workflow" || fail 'runtime-pack source validation must use a read-only hosted ARM64 runner'
+' "$workflow" || fail 'runtime-pack source validation must use a read-only self-hosted ARM64 runner'
 [[ $(grep -Fc 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-release]' "$workflow") -eq 1 ]] ||
   fail 'candidate qualification must use the dedicated ARM64 release lane'
 awk '
   /^  [a-z-]+:/ { job=$1 }
   job == "qualify-runtime-pack:" && /runs-on:.*runtime-pack-release/ { qualifier=1 }
   job == "qualify-runtime-pack:" && /environment:|: write/ { privileged=1 }
-  job == "sign-runtime-pack:" && /runs-on: ubuntu-24.04-arm/ { hosted=1 }
+  job == "sign-runtime-pack:" && /runs-on: \[self-hosted, Linux, ARM64, runtime-pack-sign\]$/ { signer=1 }
   job == "sign-runtime-pack:" && /environment: runtime-release/ { protected=1 }
   job == "sign-runtime-pack:" && /needs: qualify-runtime-pack/ { depends=1 }
   job == "sign-runtime-pack:" && /docker|GH_TOKEN:|packages:|: write|candidate\.tar/ { privileged=1 }
@@ -1377,44 +1382,39 @@ awk '
   }
   job == "assemble-runtime-pack:" && /needs: \[validate-candidate, qualify-runtime-pack, sign-runtime-pack\]/ { assembly=1 }
   job == "assemble-runtime-pack:" && /environment:|: write|GH_TOKEN:/ { privileged=1 }
-  END { exit !(qualifier && hosted && protected && depends && assembly &&
+  END { exit !(qualifier && signer && protected && depends && assembly &&
                qualified_hash == 2 && key_count == 2 && !leaked && !privileged) }
-' "$workflow" || fail 'production signing keys must stay in the read-only hosted signer after qualification'
-# shellcheck disable=SC2016
-grep -Fq 'publisher_labels: ${{ steps.publisher.outputs.labels }}' "$workflow" ||
-  fail 'candidate qualification does not expose its publisher selection'
-# shellcheck disable=SC2016
-grep -Fq 'runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}' "$workflow" ||
-  fail 'runtime-pack publication does not use the qualification-selected runner'
-publisher_selection=$(awk '
-  /^      - name: Select publisher for the qualified bundle$/ { selecting=1; next }
+' "$workflow" || fail 'production signing keys must stay in the isolated self-hosted signer after qualification'
+awk '
+  /^  [a-z-]+:/ { job=$1 }
+  /runs-on: \[self-hosted, Linux, ARM64, runtime-pack-publish\]$/ {
+    if (job == "assemble-runtime-pack:") assembly++
+    if (job == "publish-release:") publication++
+  }
+  END { exit !(assembly == 1 && publication == 1) }
+' "$workflow" || fail 'all bundle sizes must use dedicated self-hosted assembly and publication'
+asset_check=$(awk '
+  /^      - name: Check qualified asset sizes$/ { selecting=1; next }
   selecting && /^      - name:/ { exit }
   selecting && /^        run: \|$/ { reading=1; next }
   reading && /^          / { print substr($0, 11) }
 ' "$workflow")
-test -n "$publisher_selection" || fail 'missing runtime publisher selection'
+test -n "$asset_check" || fail 'missing qualified asset size check'
 publication_root="$staging/publisher-selection"
 mkdir -p -- "$publication_root/release-input/extracted/pack"
-select_publisher() {
-  : > "$publication_root/output"
-  MITOSU_BUILD_ROOT="$publication_root" GITHUB_OUTPUT="$publication_root/output" \
-    bash --noprofile --norc -euo pipefail -c "$publisher_selection"
+check_assets() {
+  MITOSU_BUILD_ROOT="$publication_root" bash --noprofile --norc -euo pipefail -c "$asset_check"
 }
 truncate -s 1073741824 "$publication_root/release-input/extracted/pack/asset-a"
 truncate -s 1073741824 "$publication_root/release-input/extracted/pack/asset-b"
-select_publisher
-grep -Fxq 'labels=["ubuntu-24.04-arm"]' "$publication_root/output" ||
-  fail 'a 2 GiB qualified bundle does not select hosted ARM64'
+check_assets
 truncate -s 1073741825 "$publication_root/release-input/extracted/pack/asset-b"
-select_publisher
-grep -Fxq 'labels=["self-hosted","Linux","ARM64","runtime-pack-publish"]' "$publication_root/output" ||
-  fail 'a large signed bundle does not select the dedicated ARM64 publisher'
+check_assets
 truncate -s 2147483648 "$publication_root/release-input/extracted/pack/asset-b"
-if select_publisher; then
-  fail 'an asset at the GitHub per-file limit reached runner selection'
+if check_assets; then
+  fail 'an asset at the per-file limit reached publication'
 fi
-[[ ! -s $publication_root/output ]] || fail 'invalid asset selected a publisher'
-pass 'runtime publisher selects hosted ARM64 for small qualified bundles and preserves large bundle capacity'
+pass 'dedicated publication permits large bundles and enforces the per-file limit'
 if grep -Fq 'runs-on: [self-hosted, Linux, X64]' "$workflow"; then
   fail 'protected runtime-pack workflow still targets the lossy x86_64 lane'
 fi
@@ -1475,8 +1475,8 @@ apt_source_args='apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.
 printf '%s\n' "$apt_source_args update" "$apt_source_args install --yes --no-install-recommends binutils musl-tools" \
   > "$staging/expected-apt-invocations"
 cmp -s "$apt_log" "$staging/expected-apt-invocations" ||
-  fail 'hosted dependency installation must use the Ubuntu distribution sources for both commands'
-pass 'hosted dependency installation scopes both APT calls to Ubuntu distribution sources'
+  fail 'self-hosted dependency installation must use the Ubuntu distribution sources for both commands'
+pass 'self-hosted dependency installation scopes both APT calls to Ubuntu distribution sources'
 awk '
   /^      - name:/ { publication = ($0 == "      - name: Publish the approved runner by digest") }
   /^    environment: runtime-release$/ { environment = NR }
@@ -1591,8 +1591,8 @@ awk '
   /^[[:space:]]+GH_TOKEN:/ { total++; scoped += download }
   END { if (total != 1 || scoped != 1) exit 1 }
 ' "$stage_workflow" || fail 'candidate staging token is exposed outside candidate download'
-grep -Fq 'runs-on: ubuntu-24.04-arm' "$stage_workflow" ||
-  fail 'candidate staging does not use a hosted ARM64 runner'
+grep -Fq 'runs-on: [self-hosted, Linux, ARM64, runtime-pack-stage]' "$stage_workflow" ||
+  fail 'candidate staging does not use a dedicated self-hosted ARM64 runner'
 grep -Fq 'environment: runtime-release' "$stage_workflow" ||
   fail 'candidate staging is not protected by the release environment'
 grep -Fq 'contents: write' "$stage_workflow" ||
@@ -1760,8 +1760,8 @@ awk '
   /docker version/ { docker_ready = NR }
   /name: Read the reviewed control image revision/ { source = NR }
   END { exit !(native && native < docker_ready && docker_ready < source) }
-' "$control_workflow" || fail 'OpenShell publication must verify Docker on the native hosted runner'
+' "$control_workflow" || fail 'OpenShell publication must verify Docker on the native self-hosted runner'
 if grep -Eq 'docker\.io\)|setfacl|systemctl start docker' "$control_workflow"; then
-  fail 'OpenShell publication must leave the hosted runner Docker service configuration intact'
+  fail 'OpenShell publication must leave the self-hosted runner Docker service configuration intact'
 fi
 pass 'protected workflows isolate signing and pin GitHub provenance actions'

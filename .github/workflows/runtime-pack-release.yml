@@ -51,7 +51,7 @@ defaults:
 jobs:
   validate-candidate:
     name: Validate reviewed release source
-    runs-on: ubuntu-24.04-arm
+    runs-on: [self-hosted, Linux, ARM64, runtime-pack-verify]
     timeout-minutes: 45
     permissions:
       contents: read
@@ -117,7 +117,7 @@ jobs:
     name: Verify Apple Silicon runtime and guest filesystems
     needs: validate-candidate
     if: ${{ inputs.target_os == 'macos' }}
-    runs-on: macos-26
+    runs-on: [self-hosted, macOS, ARM64, runtime-pack-verify]
     timeout-minutes: 45
     permissions:
       actions: read
@@ -184,7 +184,6 @@ jobs:
     outputs:
       manifest_sha512: ${{ steps.approval.outputs.manifest_sha512 }}
       manifest_artifact: ${{ steps.manifest.outputs.artifact }}
-      publisher_labels: ${{ steps.publisher.outputs.labels }}
     permissions:
       actions: read
       contents: read
@@ -323,25 +322,14 @@ jobs:
           cleanup_registry
           trap - EXIT
 
-      - name: Select publisher for the qualified bundle
-        id: publisher
+      - name: Check qualified asset sizes
         run: |
           pack="$MITOSU_BUILD_ROOT/release-input/extracted/pack"
-          bundle_bytes=0
           for asset in "$pack/"*; do
             [[ -f $asset && ! -L $asset ]]
             asset_bytes=$(stat -c %s -- "$asset")
             ((asset_bytes > 0 && asset_bytes < 2147483648))
-            bundle_bytes=$((bundle_bytes + asset_bytes))
           done
-
-          # Leave room for the Actions download and validation tools on hosted Ubuntu.
-          if ((bundle_bytes <= 2147483648)); then
-            labels='["ubuntu-24.04-arm"]'
-          else
-            labels='["self-hosted","Linux","ARM64","runtime-pack-publish"]'
-          fi
-          printf 'labels=%s\n' "$labels" >> "$GITHUB_OUTPUT"
 
       - name: Prepare the qualified manifest
         id: manifest
@@ -362,7 +350,7 @@ jobs:
     name: Sign the independently approved manifest
     needs: qualify-runtime-pack
     if: ${{ !cancelled() && needs.qualify-runtime-pack.result == 'success' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: [self-hosted, Linux, ARM64, runtime-pack-sign]
     timeout-minutes: 20
     environment: runtime-release
     permissions:
@@ -478,7 +466,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
           needs.qualify-runtime-pack.result == 'success' && needs.sign-runtime-pack.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}
+    runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]
     timeout-minutes: 45
     permissions:
       actions: read
@@ -520,12 +508,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = aarch64
           packages=(build-essential ca-certificates curl jq perl python3-jsonschema zstd)
-          if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
-            ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends "${packages[@]}"
-          else
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
-          fi
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "${packages[@]}"
 
       - name: Install pinned ML-DSA-capable OpenSSL
         run: |
@@ -595,7 +579,7 @@ jobs:
       ${{ !cancelled() && needs.validate-candidate.result == 'success' &&
           needs.qualify-runtime-pack.result == 'success' && needs.sign-runtime-pack.result == 'success' &&
           needs.assemble-runtime-pack.result == 'success' }}
-    runs-on: ${{ fromJSON(needs.qualify-runtime-pack.outputs.publisher_labels) }}
+    runs-on: [self-hosted, Linux, ARM64, runtime-pack-publish]
     # uploads.github.com is substantially slower than Actions artifact storage on
     # the protected publisher path. Preserve the measured low-speed guard below,
     # but allow the reviewed 567 MB bundle to finish at its observed throughput.
@@ -632,12 +616,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test "$(uname -m)" = aarch64
           packages=(build-essential ca-certificates curl jq perl python3-jsonschema zstd)
-          if [[ $RUNNER_ENVIRONMENT == github-hosted ]]; then
-            ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends "${packages[@]}"
-          else
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends "${packages[@]}"
-          fi
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "${packages[@]}"
 
       - name: Install pinned ML-DSA-capable OpenSSL
         run: |

@@ -31,7 +31,7 @@ defaults:
 jobs:
   stage-candidate:
     name: Upload reviewed candidate as immutable workflow artifact
-    runs-on: ubuntu-24.04-arm
+    runs-on: [self-hosted, Linux, ARM64, runtime-pack-stage]
     timeout-minutes: 90
     environment: runtime-release
     permissions:

@@ -1,5 +1,21 @@
 # Release policy
 
+Every job requires a self-hosted worker. A missing pool leaves the job queued.
+Use disposable workers with a fresh filesystem and private Docker daemon.
+Restrict runner groups to their intended repositories and trusted workflow
+refs. Labels select capacity within those groups and do not grant access.
+
+- Isolate public validation on `isolated-public-ci` with no internal network
+  access, release credentials or persistent state.
+- Build workload images on `runtime-image-build`. Publish reviewed images on
+  `runtime-image-publish` and control images on `runtime-control-publish`.
+- Stage candidates on `runtime-pack-stage`. Use `runtime-pack-verify` for
+  read-only Linux and macOS verification, and `runtime-pack-release` for
+  qualification. Only `runtime-pack-sign` signs the approved manifest.
+  Keep the signer separate from builds, qualification and publication.
+- Use Ubuntu 24.04 for Linux workers and macOS 26 for Darwin verification.
+  Install the native dependencies before admitting a worker to a pool.
+
 Pull-request workflows have read-only repository permissions and never receive
 registry credentials. They validate contracts, lint shell, build changed matrix
 entries without publishing, run native smoke tests for the host architecture,
@@ -17,7 +33,7 @@ reviewed. Their `source_sha` inputs must match the workflow commit. Both
 workflows check this before checkout and use that commit for release tooling.
 
 For workload publication, select `amd64`, `arm64`, or `both`. Each native
-GitHub-hosted build exercises the selected image offline and stages an OCI archive
+self-hosted build exercises the selected image offline and stages an OCI archive
 with its source, platform, and the packaged runner's SHA-256 and SHA-512. Select
 `verify_only` to exercise the build and save its evidence with read-only
 permissions. The protected publisher authenticates the independently signed
@@ -40,8 +56,8 @@ with the release Dockerfiles, compares the image contents to the staged
 binaries, and runs each packaged executable with networking disabled.
 The workflow runs on pull requests that change the lock or control image
 workflows and uses read-only permissions. Protected publication repeats the
-TLS and packaging checks on the same native GitHub-hosted Linux runner
-types and verifies registry digests. The index publisher runs on hosted
+TLS and packaging checks on the same native self-hosted Linux runner
+types and verifies registry digests. The index publisher runs on self-hosted
 Linux AMD64. Both jobs require approval in the protected release environment.
 
 ## Runtime-pack release contract
@@ -296,7 +312,7 @@ GitHub requires push-capable access to private draft assets. Only the existing
 protected `runtime-release` staging job fetches them, with its `GH_TOKEN`
 through `gh api` for an exact same-repository asset URL. The token is scoped
 to the download step. Pass both reviewed digests as `candidate_sha256` and
-`candidate_sha512`. Staging on a fresh GitHub-hosted Linux ARM64 runner checks
+`candidate_sha512`. Staging on a fresh self-hosted Linux ARM64 runner checks
 the declared length and both digests before uploading the exact bytes as a
 one-day, uncompressed Actions artifact. Both digests are part of the artifact
 name. Qualification and assembly select it from the exact approved staging run.
@@ -308,7 +324,7 @@ with the exact source SHA, `runtime-pack-<pack_id>` release tag, successful
 candidate staging run ID, both candidate digests, the independent ML-DSA-87
 approval, and the explicit GitHub Release download directory URL for that tag.
 The protected workflow requires schema 4, flat compressed source paths, and
-individual payloads below 2 GiB. A read-only GitHub-hosted Linux ARM64 job
+individual payloads below 2 GiB. A read-only self-hosted Linux ARM64 job
 validates the reviewed source, release inputs and repository tests first.
 The read-only qualification job checks candidate bytes and OCI provenance
 on the dedicated ARM64 runner. It rejects path traversal, links, special
@@ -339,7 +355,7 @@ the manifest SHA-512, the release tag, the source revision and the staging
 run ID. It checks the approved workload image and guest filesystem contents,
 then stages the qualified manifest.
 
-After approval in the protected release environment, a fresh GitHub-hosted
+After approval in the protected release environment, a fresh self-hosted
 Ubuntu ARM64 signer downloads that manifest and verifies the independent
 approval again. Both signing keys sign the same approved manifest bytes.
 The signing job uploads the two detached signatures, the public Ed25519
@@ -347,8 +363,8 @@ pin and the release handoff.
 
 A read-only assembly job verifies both original archive digests, installs
 the detached signatures and verifies the complete pack. Assembly and
-publication use hosted Ubuntu ARM64 for qualified payloads through 2 GiB
-in total. Larger payloads use the dedicated ARM64 publisher. Each asset
+publication always use dedicated self-hosted ARM64 workers with the
+`runtime-pack-publish` label, regardless of bundle size. Each asset
 must fit the GitHub per-file limit. The reassembled bundle is retained
 for publication retries. The publisher verifies approval, the runner-lock
 proof and both manifest signatures before publishing. It regenerates

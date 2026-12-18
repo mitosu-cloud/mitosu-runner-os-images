@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images
+  MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}
 
 defaults:
   run:
@@ -22,7 +22,7 @@ defaults:
 jobs:
   contract:
     name: Validate repository contract
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, Linux, X64, isolated-public-ci]
     timeout-minutes: 10
     steps:
       - name: Check out source
@@ -51,12 +51,12 @@ jobs:
           make lint
 
       - name: Resolve matrix report
-        run: ./scripts/resolve-matrix.sh --output /tmp/mitosu-runner-os-images/reports/resolved-matrix.json
+        run: ./scripts/resolve-matrix.sh --output /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}/reports/resolved-matrix.json
 
       - name: Upload resolved matrix
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: resolved-matrix
-          path: /tmp/mitosu-runner-os-images/reports/resolved-matrix.json
+          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}/reports/resolved-matrix.json
           if-no-files-found: error
           retention-days: 7
