@@ -5,7 +5,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import platform
+import plistlib
 import re
+import struct
 import subprocess
 import tempfile
 
@@ -13,17 +16,35 @@ import tempfile
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SOURCE_COMMIT = re.compile(r"[0-9a-f]{40}")
-EMBEDDED_NAMES = {
-    "libkrun.so.zst",
-    "libkrunfw.so.5.zst",
+RUNTIME_LIBRARIES = {
+    "linux": {"libkrun.so.zst", "libkrunfw.so.5.zst"},
+    "macos": {"libkrun.dylib.zst", "libkrunfw.5.dylib.zst"},
+}
+GUEST_COMPONENTS = {
     "openshell-sandbox.zst",
     "openshell-supervisor.zst",
     "openshell-vm-init.zst",
     "umoci.zst",
 }
+LINUX_MACHINES = {'x86_64': 62, 'aarch64': 183}
+PT_LOAD = 1
+PT_DYNAMIC = 2
+PT_INTERP = 3
+PF_X = 1
+DT_NULL = 0
+DT_NEEDED = 1
 MAX_DRIVER_BYTES = 512 * 1024**2
 MAX_PROVENANCE_BYTES = 1024**2
 MAX_EMBEDDED_BYTES = 256 * 1024**2
+ARM64_MACHO = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"
+MH_EXECUTE = 2
+MH_DYLIB = 6
+VM_HOST_ARTIFACTS = {"runner_vm_host", "libkrun", "libkrunfw", "libkrun_runtime_binding"}
+DEVELOPER_ID_REQUIREMENT = (
+    "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists "
+    'and certificate leaf[subject.OU] = "AA56999Y73"'
+)
 
 
 def fail(message):
@@ -96,6 +117,11 @@ def expand_artifact(pack, item, maximum_size):
         hashlib.sha256(data).hexdigest() == item["sha256"],
         f"expanded SHA-256 mismatch: {item['name']}",
     )
+    if "sha512" in item:
+        require(
+            hashlib.sha512(data).hexdigest() == item["sha512"],
+            f"expanded SHA-512 mismatch: {item['name']}",
+        )
     return data
 
 
@@ -149,16 +175,188 @@ def embedded_blob(driver, entry):
     return expanded
 
 
+def target(manifest):
+    os_name, architecture = manifest["target_os"], manifest["target_arch"]
+    require(
+        (os_name == "linux" and architecture in {"aarch64", "x86_64"})
+        or (os_name == "macos" and architecture == "aarch64"),
+        "unsupported production VM driver target",
+    )
+    return os_name
+
+
+def check_linux_elf(binary, name, architecture, *, shared=False, static=False):
+    label = f'{name} must be a Linux {architecture} ELF'
+    if len(binary) < 64 or binary[:7] != b'\x7fELF\x02\x01\x01':
+        raise ValueError(label)
+    kind, machine = struct.unpack_from('<HH', binary, 16)
+    entry_point, offset, entry_size, count = struct.unpack_from('<QQ14xHH', binary, 24)
+    allowed_kinds = (3,) if shared else (2, 3)
+    if kind not in allowed_kinds or machine != LINUX_MACHINES[architecture]:
+        raise ValueError(label)
+    if offset < 64 or entry_size != 56 or not count:
+        raise ValueError(f'{name} has invalid ELF program headers')
+    if offset + entry_size * count > len(binary):
+        raise ValueError(f'{name} has a truncated ELF program table')
+    segments = [
+        struct.unpack_from('<IIQQ8xQQ', binary, offset + entry_size * index)
+        for index in range(count)
+    ]
+    loads = [segment for segment in segments if segment[0] == PT_LOAD]
+    if not loads:
+        raise ValueError(f'{name} has no loadable ELF segments')
+    if any(start + size > len(binary) or size > memory
+           for _, _, start, _, size, memory in loads):
+        raise ValueError(f'{name} has an invalid ELF load segment')
+    if not shared and (entry_point == 0 or not any(
+            flags & PF_X and address <= entry_point < address + size
+            for _, flags, _, address, size, _ in loads)):
+        raise ValueError(f'{name} has no executable ELF entry point')
+    segment_types = {segment[0] for segment in segments}
+    if shared and PT_INTERP in segment_types:
+        raise ValueError(f'{name} must be a shared object without an interpreter')
+    if not static:
+        return
+    if PT_INTERP in segment_types:
+        raise ValueError(f'{name} must be statically linked')
+    for segment, _, start, _, size, _ in segments:
+        if segment != PT_DYNAMIC:
+            continue
+        end = start + size
+        if not size or size % 16 or end > len(binary):
+            raise ValueError(f'{name} has an invalid ELF dynamic table')
+        for entry in range(start, end, 16):
+            tag = struct.unpack_from('<q', binary, entry)[0]
+            if tag == DT_NULL:
+                break
+            if tag == DT_NEEDED:
+                raise ValueError(f'{name} must be statically linked')
+        else:
+            raise ValueError(f'{name} has an unterminated ELF dynamic table')
+
+
+def check_darwin_macho(binary, name, *, shared=False):
+    require(len(binary) >= 32 and binary.startswith(ARM64_MACHO),
+            f"{name} must be a thin ARM64 Mach-O")
+    file_type = struct.unpack_from("<I", binary, 12)[0]
+    require(file_type == (MH_DYLIB if shared else MH_EXECUTE),
+            f"{name} has the wrong Mach-O file type")
+
+
+def verify_darwin_signature(binary, name, *, shared=False, require_hypervisor=False):
+    check_darwin_macho(binary, name, shared=shared)
+    with tempfile.NamedTemporaryFile(prefix="mitosu-native-runtime-") as signed:
+        signed.write(binary)
+        signed.flush()
+        signature = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "-R", "=" + DEVELOPER_ID_REQUIREMENT, signed.name],
+            capture_output=True, timeout=20,
+        )
+        require(signature.returncode == 0, f"{name} must have a valid Tlaloc Developer ID signature")
+        if not require_hypervisor:
+            return
+        entitlements = subprocess.run(
+            ["/usr/bin/codesign", "--display", "--xml", "--entitlements", "-", signed.name],
+            capture_output=True, timeout=20,
+        )
+        try:
+            values = plistlib.loads(entitlements.stdout) if entitlements.returncode == 0 else {}
+        except (ValueError, TypeError, plistlib.InvalidFileException):
+            values = {}
+        require(
+            isinstance(values, dict) and values.get("com.apple.security.hypervisor") is True,
+            f"{name} must be signed with the Hypervisor entitlement",
+        )
+
+
+def binding(pack, manifest, name):
+    entry = artifact(manifest, name)
+    require(entry["executable"] is False, f"{name} must be data")
+    try:
+        value = json.loads(expand_artifact(pack, entry, 16 * 1024), object_pairs_hook=unique_object)
+    except ValueError:
+        fail(f"{name} is not valid JSON")
+    require(isinstance(value, dict), f"{name} is not an object")
+    return value
+
+
+def verify_native_binary(binary, name, os_name, architecture, *,
+                         shared=False, verify_signatures=False, require_hypervisor=False):
+    if os_name == "linux":
+        check_linux_elf(binary, name, architecture, shared=shared)
+    elif verify_signatures:
+        verify_darwin_signature(binary, name, shared=shared, require_hypervisor=require_hypervisor)
+    else:
+        check_darwin_macho(binary, name, shared=shared)
+
+
+def verify_mode_a(pack, manifest, os_name, architecture, *, verify_signatures):
+    host_item = artifact(manifest, "runner_vm_host")
+    require(host_item["executable"] is True, "libkrun VM host must be executable")
+    host = expand_artifact(pack, host_item, MAX_DRIVER_BYTES)
+    verify_native_binary(host, "libkrun VM host", os_name, architecture,
+                         verify_signatures=verify_signatures, require_hypervisor=True)
+    libraries = [artifact(manifest, name) for name in ("libkrun", "libkrunfw")]
+    for library in libraries:
+        require(library["executable"] is False, f"{library['name']} must be a library artifact")
+        binary = expand_artifact(pack, library, MAX_EMBEDDED_BYTES)
+        verify_native_binary(binary, library["name"], os_name, architecture,
+                             shared=True, verify_signatures=verify_signatures)
+    scoped_sync = binding(pack, manifest, "libkrun_runtime_binding")
+    expected_sync = {
+        "scoped_sync_abi": 1,
+        "stage_isolation_abi": 1,
+        "dirty_object_limit_per_writable_device": 128,
+        "worker_sha256": host_item["sha256"],
+        "library_sha256": libraries[0]["sha256"],
+    }
+    require(
+        all(type(scoped_sync.get(key)) is type(value) and scoped_sync.get(key) == value
+            for key, value in expected_sync.items()),
+        "libkrun runtime binding differs from the packaged VM host and library",
+    )
+    for entry in manifest["oci_images"]:
+        attestation = entry.get("attestation")
+        if attestation is None or attestation["guest_target"] != f"linux_{architecture}":
+            continue
+        name = f"runner_rootfs_{attestation['image_id']}_{architecture}"
+        rootfs = artifact(manifest, name)
+        require(rootfs["executable"] is False, f"{name} must be a disk image artifact")
+        value = binding(pack, manifest, name + "_binding")
+        expected = {
+            "schema_version": 1,
+            "guest_arch": architecture,
+            "image_reference": entry["reference"],
+            "rootfs_sha256": rootfs["sha256"],
+            **{key: attestation[key] for key in ("marker_sha256", "tool_uid", "tool_gid")},
+        }
+        require(
+            all(type(value.get(key)) is type(item) and value.get(key) == item for key, item in expected.items()),
+            f"{name} binding differs from the attested workload and packaged rootfs",
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pack", type=Path)
+    parser.add_argument("--verify-darwin-signatures", action="store_true")
+    parser.add_argument("--require-mode-a", action="store_true")
     args = parser.parse_args()
     manifest = json.loads((args.pack / "manifest.json").read_text())
+    os_name = target(manifest)
+    architecture = manifest["target_arch"]
+    if args.verify_darwin_signatures:
+        require(
+            os_name == "macos" and platform.system() == "Darwin" and platform.machine() == "arm64",
+            "native verification requires an Apple Silicon macOS verifier and pack",
+        )
     driver_item = artifact(manifest, "openshell_driver_vm")
     provenance_item = artifact(manifest, "openshell_driver_vm_provenance")
     require(driver_item["executable"] is True, "OpenShell VM driver must be executable")
     require(provenance_item["executable"] is False, "driver provenance must not be executable")
     driver = expand_artifact(args.pack, driver_item, MAX_DRIVER_BYTES)
+    verify_native_binary(driver, "OpenShell VM driver", os_name, architecture,
+                         verify_signatures=args.verify_darwin_signatures, require_hypervisor=True)
     provenance_bytes = expand_artifact(args.pack, provenance_item, MAX_PROVENANCE_BYTES)
     try:
         provenance = json.loads(provenance_bytes, object_pairs_hook=unique_object)
@@ -196,9 +394,19 @@ def main():
     require(isinstance(entries, list), "embedded runtime artifact inventory is missing")
     by_name = {entry.get("name"): entry for entry in entries if isinstance(entry, dict)}
     require(len(by_name) == len(entries), "embedded runtime artifact names are missing or duplicated")
-    require(set(by_name) == EMBEDDED_NAMES, "embedded runtime artifact inventory is incomplete")
+    require(
+        set(by_name) == GUEST_COMPONENTS | RUNTIME_LIBRARIES[os_name],
+        "embedded runtime artifact inventory does not match the pack platform",
+    )
 
     expanded = {name: embedded_blob(driver, entry) for name, entry in by_name.items()}
+    for name in ("openshell-sandbox", "openshell-vm-init", "umoci"):
+        check_linux_elf(expanded[name + ".zst"], f"embedded {name}", architecture, static=True)
+    verify_native_binary(expanded["openshell-supervisor.zst"], "embedded openshell-supervisor",
+                         os_name, architecture, verify_signatures=args.verify_darwin_signatures)
+    for name in sorted(RUNTIME_LIBRARIES[os_name]):
+        verify_native_binary(expanded[name], f"embedded {name.removesuffix('.zst')}",
+                             os_name, architecture, shared=True, verify_signatures=args.verify_darwin_signatures)
     for name, binary_name in [
         ("openshell-supervisor.zst", "openshell-supervisor"),
         ("openshell-sandbox.zst", "openshell-sandbox"),
@@ -212,6 +420,11 @@ def main():
         b"parent-liveness-stdin" in expanded["openshell-supervisor.zst"],
         "embedded supervisor lacks the parent-liveness-stdin option",
     )
+    has_mode_a = any(item["name"] in VM_HOST_ARTIFACTS or item["name"].startswith("runner_rootfs_")
+                     for item in manifest["artifacts"])
+    if args.require_mode_a or os_name == "macos" or has_mode_a:
+        verify_mode_a(args.pack, manifest, os_name, architecture,
+                      verify_signatures=args.verify_darwin_signatures)
     print(
         json.dumps(
             {
@@ -225,4 +438,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        fail(str(error))

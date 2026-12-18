@@ -41,6 +41,7 @@ while (($# > 0)); do
 done
 
 require_command jq
+python3 "$SCRIPT_DIR/verify-openshell-lock.py" --allow-pending >/dev/null
 [[ -f $matrix_path ]] || die "matrix does not exist: $matrix_path"
 
 for schema_path in "$REPOSITORY_ROOT"/schemas/*.schema.json; do

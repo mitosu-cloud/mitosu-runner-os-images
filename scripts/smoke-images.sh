@@ -50,6 +50,7 @@ image_id=unknown
 architecture=unknown
 source_revision=unknown
 runner_version=unknown
+runner_transport=unknown
 execution=unknown
 summary_path=
 staging_directory=
@@ -71,6 +72,7 @@ write_summary() {
     --arg architecture "$architecture" \
     --arg source_revision "$source_revision" \
     --arg image_reference "$image_reference" \
+    --arg runner_transport "$runner_transport" \
     --arg runner_version "$runner_version" \
     --arg execution "$execution" \
     --arg status "$status" \
@@ -82,6 +84,7 @@ write_summary() {
       source_revision: $source_revision,
       image_reference: $image_reference,
       runner_version: $runner_version,
+      runner_transport: $runner_transport,
       execution: $execution,
       duration_seconds: $duration_seconds,
       status: $status
@@ -213,6 +216,23 @@ runner_version=$(run_podman run --rm --network none --read-only \
   --tmpfs /run:rw,mode=0755 \
   --tmpfs /tmp:rw,mode=1777 \
   "$image_reference" --version)
+reported_transport=$(run_podman run --rm --network none --read-only \
+  --security-opt no-new-privileges --user 1000:1000 \
+  --tmpfs /tmp:rw,mode=1777 "$image_reference" check-transport)
+[[ $reported_transport == "$(jq -er '.runner_transport' "$marker_path")" ]] ||
+  die 'live runner transport differs from the image marker'
+runner_transport=$reported_transport
+
+if [[ $family == ubuntu ]]; then
+  # shellcheck disable=SC2016 # The loop runs inside the container.
+  run_podman run --rm --network none --read-only \
+    --user 0:0 --entrypoint /bin/sh "$image_reference" -c \
+    'for path in /run/ubuntu-archive/dists /run/secrets/ubuntu_ca \
+       /run/ubuntu-toolchains/node.tar.xz /run/ubuntu-toolchains/python.tar.xz /run/ubuntu-toolchains/uv.tar.gz
+     do
+       test ! -e "$path" || exit 1
+     done'
+fi
 
 case $profile in
   node)
@@ -239,7 +259,7 @@ if [[ -n $acp_application_root ]]; then
     'test "$(stat -c "%u:%g:%a" "$ACP_APPLICATION_ROOT")" = 1000:1000:750 && test "$(stat -c "%u:%g:%a" "$ACP_PACKAGE_CACHE_ROOT")" = 1000:1000:750'
 fi
 
-run_podman run --rm --network none --read-only \
+run_podman run --rm --interactive --network none --read-only \
   --security-opt no-new-privileges \
   --user 0:0 \
   --env HOME=/home/mitosu \
@@ -260,8 +280,8 @@ run_podman run --rm --network none --read-only \
   --tmpfs /var/cache/mitosu:rw,mode=0750 \
   --tmpfs /run:rw,mode=0755 \
   --tmpfs /tmp:rw,mode=1777 \
-  --volume "$REPOSITORY_ROOT/tests/common/smoke.sh:/opt/mitosu-common-smoke:ro" \
   "$image_reference" -c \
-  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /opt/mitosu-common-smoke'
+  'chown 1000:1000 /home/mitosu /workspace /mitosu/workspace /mitosu/home /mitosu/scratch /var/lib/mitosu/apps /var/cache/mitosu && exec setpriv --reuid=1000 --regid=1000 --init-groups /bin/bash -s' \
+  < "$REPOSITORY_ROOT/tests/common/smoke.sh"
 
 status=passed
