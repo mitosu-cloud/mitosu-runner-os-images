@@ -1,0 +1,155 @@
+name: Runtime control preflight
+
+on:
+  pull_request:
+    paths:
+      - locks/openshell.json
+      - .github/workflows/openshell-control-images.yml
+      - .github/workflows/runtime-control-tls.yml
+      - scripts/install-hosted-ubuntu-packages.sh
+  push:
+    branches: [main]
+    paths:
+      - locks/openshell.json
+      - .github/workflows/openshell-control-images.yml
+      - .github/workflows/runtime-control-tls.yml
+      - scripts/install-hosted-ubuntu-packages.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+concurrency:
+  group: runtime-control-tls-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  control-tls:
+    name: Control runtime (${{ matrix.architecture }})
+    runs-on: [self-hosted, Linux, "${{ matrix.runner }}", isolated-public-ci]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: X64
+            gnu_target: x86_64-unknown-linux-gnu
+            musl_target: x86_64-unknown-linux-musl
+          - architecture: arm64
+            runner: ARM64
+            gnu_target: aarch64-unknown-linux-gnu
+            musl_target: aarch64-unknown-linux-musl
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Set the runner-local build directory
+        run: printf 'CARGO_TARGET_DIR=%s/openshell-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            locks
+            scripts
+
+      - name: Select the locked source revision
+        id: lock
+        run: |
+          revision=$(jq -er '.source_revision | select(test("^[a-f0-9]{40}$"))' locks/openshell.json)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mitosu-cloud/openshell
+          ref: ${{ steps.lock.outputs.revision }}
+          path: openshell
+          persist-credentials: false
+
+      - name: Install native build dependencies
+        env:
+          GNU_TARGET: ${{ matrix.gnu_target }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
+        run: |
+          ./scripts/install-hosted-ubuntu-packages.sh --no-install-recommends binutils build-essential cmake musl-tools pkg-config
+          rustup toolchain install 1.95.0 --profile minimal
+          rustup target add --toolchain 1.95.0 "$GNU_TARGET" "$MUSL_TARGET"
+
+      - name: Verify runtime control authentication
+        working-directory: openshell
+        env:
+          SOURCE_REVISION: ${{ steps.lock.outputs.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          printf 'Testing OpenShell %s on %s\n' "$SOURCE_REVISION" "$(uname -m)"
+          bash scripts/verify-runtime-control-tls.sh
+
+      - name: Build release binaries for the native architecture
+        working-directory: openshell
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          GNU_TARGET: ${{ matrix.gnu_target }}
+          MUSL_TARGET: ${{ matrix.musl_target }}
+          SOURCE_REVISION: ${{ steps.lock.outputs.revision }}
+        run: |
+          cargo +1.95.0 clean --profile dev
+          version=$(cargo +1.95.0 metadata --no-deps --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "openshell-core").version')
+          export OPENSHELL_GIT_VERSION="${version}+g${SOURCE_REVISION}"
+          musl_linker_env="CARGO_TARGET_${MUSL_TARGET^^}_LINKER"
+          export "${musl_linker_env//-/_}=cc"
+          export "CC_${MUSL_TARGET//-/_}=musl-gcc"
+          GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release --target "$GNU_TARGET" \
+            -p openshell-supervisor --bin openshell-supervisor
+          GIT_DIR=/nonexistent cargo +1.95.0 build --locked --release --target "$MUSL_TARGET" \
+            -p openshell-sandbox --bin openshell-sandbox
+          supervisor="$CARGO_TARGET_DIR/$GNU_TARGET/release/openshell-supervisor"
+          sandbox="$CARGO_TARGET_DIR/$MUSL_TARGET/release/openshell-sandbox"
+          headers=$(readelf --program-headers --wide "$sandbox")
+          dynamic=$(readelf --dynamic --wide "$sandbox")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<<"$headers" ||
+             grep -Fq '(NEEDED)' <<<"$dynamic"; then
+            echo "sandbox runtime depends on an ELF loader or shared library" >&2
+            exit 1
+          fi
+          stage="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE"
+          install -Dm0555 "$supervisor" "$stage/openshell-supervisor"
+          install -Dm0555 "$sandbox" "$stage/openshell-sandbox"
+
+      - name: Verify and run locally packaged binaries
+        working-directory: openshell
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          SOURCE_REVISION: ${{ steps.lock.outputs.revision }}
+        run: |
+          for component in supervisor sandbox; do
+            name="local/openshell-$component:preflight"
+            docker buildx build --load --platform "linux/$ARCHITECTURE" \
+              --file "deploy/docker/Dockerfile.$component" --target "$component" \
+              --label org.opencontainers.image.revision="$SOURCE_REVISION" \
+              --provenance=false --tag "$name" .
+            image=$(docker image inspect --format '{{.Id}}' "$name")
+            executable="/openshell-$component"
+            docker image inspect "$image" | jq -e --arg arch "$ARCHITECTURE" \
+              --arg source "$SOURCE_REVISION" --arg executable "$executable" '
+                length == 1 and (.[0] | .Os == "linux" and .Architecture == $arch
+                  and .Config.Labels["org.opencontainers.image.revision"] == $source
+                  and .Config.Entrypoint == [$executable] and (.Config.Cmd // []) == []
+                  and .Config.User == "65532:65532")
+              ' >/dev/null
+            (
+              container=$(docker create --pull=never "$image")
+              trap 'docker rm "$container" >/dev/null' EXIT
+              tested="deploy/docker/.build/prebuilt-binaries/$ARCHITECTURE$executable"
+              docker cp "$container:$executable" - | tar -xO | cmp - "$tested"
+            )
+            version=$(docker run --rm --pull=never --network=none --read-only --cap-drop ALL \
+              --security-opt no-new-privileges "$image" --version)
+            [[ "$version" == "openshell-$component "*"+g$SOURCE_REVISION" ]]
+            printf '%s %s %s\n' "$ARCHITECTURE" "$image" "$version"
+          done

@@ -1,4 +1,4 @@
-name: Self-hosted runner OS publication
+name: Native runner OS publication
 
 on:
   workflow_dispatch:
@@ -34,41 +34,46 @@ on:
           - amd64
           - arm64
           - both
-      allow_emulated:
-        description: Allow a non-native architecture build and smoke test
-        required: true
+      verify_only:
+        description: Build and verify native artifacts without publishing
         default: false
         type: boolean
+
+permissions:
+  contents: read
 
 concurrency:
   group: self-hosted-runner-os-publish
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
 jobs:
-  publish:
-    runs-on: [self-hosted, Linux, X64]
-    timeout-minutes: 120
-    environment: runtime-release
+  build:
+    name: Build and verify (${{ matrix.architecture }})
+    runs-on: [self-hosted, Linux, "${{ matrix.architecture == 'arm64' && 'ARM64' || 'X64' }}", isolated-public-ci]
     permissions:
-      attestations: write
       contents: read
-      id-token: write
-      packages: write
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON(inputs.architecture == 'both' && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
+    timeout-minutes: 90
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      MITOSU_BUILD_ROOT: /tmp/mitosu-runner-os-images
-      MITOSU_REGISTRY_USER: ${{ github.actor }}
+      ARCHITECTURE: ${{ inputs.architecture }}
+      DISTRIBUTION: ${{ inputs.distribution }}
+      PROFILE: ${{ inputs.profile }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      WORKFLOW_SHA: ${{ github.workflow_sha }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
     steps:
       - name: Validate immutable inputs
-        env:
-          ALLOW_EMULATED: ${{ inputs.allow_emulated }}
-          ARCHITECTURE: ${{ inputs.architecture }}
-          DISTRIBUTION: ${{ inputs.distribution }}
-          PROFILE: ${{ inputs.profile }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
           [[ "$RELEASE_TAG" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]]
           [[ "$DISTRIBUTION" == ubuntu-26.04 || "$DISTRIBUTION" == almalinux-10 ]]
           [[ "$PROFILE" == common || "$PROFILE" == node || "$PROFILE" == python ]]
@@ -76,68 +81,193 @@ jobs:
             [[ "$DISTRIBUTION" == ubuntu-26.04 ]]
           fi
           [[ "$ARCHITECTURE" == amd64 || "$ARCHITECTURE" == arm64 || "$ARCHITECTURE" == both ]]
-          [[ "$ALLOW_EMULATED" == true || "$ALLOW_EMULATED" == false ]]
-          if [[ "$ARCHITECTURE" == arm64 || "$ARCHITECTURE" == both ]]; then
-            [[ "$ALLOW_EMULATED" == true ]]
-          fi
 
       - name: Check out exact source revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
 
-      - name: Verify source and pre-provisioned worker tools
+      - name: Prepare the native runner
         env:
-          ARCHITECTURE: ${{ inputs.architecture }}
+          TARGET_ARCH: ${{ matrix.architecture }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          case "$TARGET_ARCH:$(uname -m)" in
+            amd64:x86_64|arm64:aarch64) ;;
+            *) printf 'Expected native linux/%s runner\n' "$TARGET_ARCH" >&2; exit 1 ;;
+          esac
+          ./scripts/install-hosted-ubuntu-packages.sh e2fsprogs podman python3-jsonschema
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/usr/bin/env bash\nexec sudo -n /usr/bin/podman "$@"\n' > "$RUNNER_TEMP/bin/podman"
+          chmod 0755 "$RUNNER_TEMP/bin/podman"
+          printf '%s\n' "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-workload.XXXXXXXX)" >> "$GITHUB_ENV"
+
+      - name: Pull the locked runner with read-only package access
+        id: locked-runner
+        env:
+          TARGET_ARCH: ${{ matrix.architecture }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source scripts/lib/podman.sh
+          reference=$(jq -er '
+            select(.repository == "ghcr.io/mitosu-cloud/mitosurunner" and .status == "locked"
+              and (.index_digest | test("^sha256:[a-f0-9]{64}$")))
+            | .repository + "@" + .index_digest
+          ' locks/runner.json)
+          umask 077
+          test -n "$GH_TOKEN"
+          authfile=$(mktemp "$RUNNER_TEMP/runner-read-auth.XXXXXXXX")
+          trap 'rm -f -- "$authfile"' EXIT
+          printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" | base64 | tr -d '\n' \
+            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' > "$authfile"
+          unset GH_TOKEN
+          run_podman pull --authfile "$authfile" --arch "$TARGET_ARCH" "$reference"
+          details=$(run_podman image inspect --format '{{.Id}} {{.Architecture}}' "$reference")
+          read -r runner_id architecture <<< "$details"
+          test "$architecture" = "$TARGET_ARCH"
+          runner_id="sha256:${runner_id#sha256:}"
+          [[ "$runner_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image_id=%s\nreference=%s\n' "$runner_id" "$reference" >> "$GITHUB_OUTPUT"
+
+      - name: Build and exercise the locked native image
+        env:
+          TARGET_ARCH: ${{ matrix.architecture }}
+          RUNNER_IMAGE_ID: ${{ steps.locked-runner.outputs.image_id }}
+          RUNNER_REFERENCE: ${{ steps.locked-runner.outputs.reference }}
+        run: |
+          source scripts/lib/podman.sh
+          image_id="$DISTRIBUTION-$PROFILE"
+          image="localhost/mitosu/$image_id:${SOURCE_SHA:0:12}-$TARGET_ARCH"
+          ./scripts/build-images.sh --distribution "$DISTRIBUTION" --profile "$PROFILE" --architecture "$TARGET_ARCH" \
+            --runner-image "$RUNNER_IMAGE_ID" --runner-source-digest "$RUNNER_REFERENCE"
+          ./scripts/verify-images.sh --image "$image"
+          runner=$(jq -er '.binary_path' locks/runner.json)
+          sha256=$(run_podman run --rm --network none --read-only --entrypoint /usr/bin/sha256sum "$image" "$runner")
+          sha512=$(run_podman run --rm --network none --read-only --entrypoint /usr/bin/sha512sum "$image" "$runner")
+          sha256=${sha256%% *}
+          sha512=${sha512%% *}
+          test "$sha256" = "$(jq -er --arg arch "$TARGET_ARCH" '.binary_sha256[$arch]' locks/runner.json)"
+          test "$sha512" = "$(jq -er --arg arch "$TARGET_ARCH" '.binary_sha512[$arch]' locks/runner.json)"
+
+          stage="$RUNNER_TEMP/staged/native-workload-$TARGET_ARCH"
+          mkdir -p "$stage"
+          archive="$stage/image.oci.tar"
+          run_podman save --format oci-archive "$image" > "$archive"
+          config=$(jq -er '.local_image_digest' "$MITOSU_BUILD_ROOT/reports/$image_id-$TARGET_ARCH-build.json")
+          archive_sha256=$(sha256sum "$archive")
+          archive_sha512=$(sha512sum "$archive")
+          jq -n --arg source_revision "$SOURCE_SHA" --arg release_tag "$RELEASE_TAG" \
+            --arg image_id "$image_id" --arg architecture "$TARGET_ARCH" \
+            --arg configuration_digest "sha256:${config#sha256:}" --arg runner_sha256 "$sha256" \
+            --arg runner_sha512 "$sha512" --arg archive_sha256 "${archive_sha256%% *}" \
+            --arg archive_sha512 "${archive_sha512%% *}" \
+            '{schema_version:1, verification:"native", $source_revision, $release_tag, $image_id,
+              $architecture, $configuration_digest, $runner_sha256, $runner_sha512,
+              $archive_sha256, $archive_sha512}' > "$stage/receipt.json"
+          python3 scripts/prepare-native-workload-release.py "$RUNNER_TEMP/staged" "$RUNNER_TEMP/verified-native" \
+            --architecture "$TARGET_ARCH" --source-revision "$SOURCE_SHA" --release-tag "$RELEASE_TAG" \
+            --image-id "$image_id" --runner-lock locks/runner.json
+
+      - name: Upload native image and receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-workload-${{ matrix.architecture }}
+          path: ${{ runner.temp }}/staged/native-workload-${{ matrix.architecture }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 5
+
+  publish:
+    if: ${{ !inputs.verify_only }}
+    needs: build
+    runs-on: [self-hosted, Linux, X64, runtime-image-publish]
+    timeout-minutes: 90
+    environment: runtime-release
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - name: Check immutable publication source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$SOURCE_SHA" = "$WORKFLOW_SHA"
+
+      - name: Check out exact source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+
+      - name: Install publication and ML-DSA verification tools
+        env:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          for tool in curl gh git jq jsonschema podman realpath; do
-            command -v "$tool"
-          done
-          if [[ "$ARCHITECTURE" == arm64 || "$ARCHITECTURE" == both ]]; then
-            test -r /proc/sys/fs/binfmt_misc/qemu-aarch64
-            grep -qx enabled /proc/sys/fs/binfmt_misc/qemu-aarch64
-            grep -Eq '^flags:.*F' /proc/sys/fs/binfmt_misc/qemu-aarch64
-          fi
+          ./scripts/install-hosted-ubuntu-packages.sh build-essential python3-jsonschema skopeo
+          ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
+          printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-workload.XXXXXXXX)" >> "$GITHUB_ENV"
 
-      - name: Validate repository contract
-        run: make test
-
-      - name: Publish verified image
+      - name: Authenticate the independently approved runner lock
         env:
-          ALLOW_EMULATED: ${{ inputs.allow_emulated }}
+          RUNNER_LOCK_PIN_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PUBLIC_KEY_B64 }}
+          RUNNER_LOCK_PROOF_B64: ${{ vars.MITOSU_RUNNER_LOCK_ML_DSA_87_PROOF_B64 }}
+          APPROVAL_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_APPROVAL_ML_DSA_87_PUBLIC_KEY_B64 }}
+          PACK_PIN_B64: ${{ vars.MITOSU_RUNTIME_PACK_ML_DSA_87_PUBLIC_KEY_B64 }}
+        run: |
+          runner_lock="$RUNNER_TEMP/verified-runner.json"
+          (umask 077; ./scripts/runner-lock-proof.sh verify locks/runner.json > "$runner_lock")
+
+      - name: Download native artifacts from this workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: native-workload-*
+          path: ${{ runner.temp }}/native-workload
+
+      - name: Verify every native image before publication
+        env:
           ARCHITECTURE: ${{ inputs.architecture }}
           DISTRIBUTION: ${{ inputs.distribution }}
           PROFILE: ${{ inputs.profile }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          args=(
-            --tag "$RELEASE_TAG"
-            --distribution "$DISTRIBUTION"
-            --profile "$PROFILE"
-          )
-          if [[ "$ARCHITECTURE" == both ]]; then
-            args+=(--architecture amd64 --architecture arm64)
-          else
-            args+=(--architecture "$ARCHITECTURE")
-          fi
-          if [[ "$ALLOW_EMULATED" == true ]]; then
-            args+=(--allow-emulated)
-          fi
-          ./scripts/build-and-push-images.sh \
-            "${args[@]}"
+          python3 scripts/prepare-native-workload-release.py "$RUNNER_TEMP/native-workload" \
+            "$RUNNER_TEMP/verified-workload" --architecture "$ARCHITECTURE" \
+            --source-revision "$SOURCE_SHA" --release-tag "$RELEASE_TAG" \
+            --image-id "$DISTRIBUTION-$PROFILE" --runner-lock "$RUNNER_TEMP/verified-runner.json"
+
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: '1.4.0'
+
+      - name: Publish verified manifests and read back immutable digests
+        env:
+          HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          umask 077
+          install -d -m 0700 "$HOME/.docker"
+          printf '%s:%s' "$GITHUB_ACTOR" "$GH_TOKEN" \
+            | base64 | tr -d '\n' \
+            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' > "$HOME/.docker/config.json"
+          ./scripts/publish-native-workload.sh "$RUNNER_TEMP/native-workload" "$RUNNER_TEMP/verified-workload"
 
       - name: Locate and summarize immutable release report
         id: report
         env:
           ARCHITECTURE: ${{ inputs.architecture }}
-          PROFILE: ${{ inputs.profile }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          report="$MITOSU_BUILD_ROOT/releases/$RELEASE_TAG-${SOURCE_SHA:0:12}/push-report.json"
+          report="$RUNNER_TEMP/verified-workload/push-report.json"
           test -f "$report"
           jq -e --arg architecture "$ARCHITECTURE" '
             (.images | length == 1)
@@ -171,19 +301,6 @@ jobs:
           fi
           printf 'subject_digest=%s\n' "$subject_digest" >> "$GITHUB_OUTPUT"
 
-      - name: Configure isolated GHCR credentials for provenance
-        env:
-          HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          test -n "$GH_TOKEN"
-          test -n "$MITOSU_REGISTRY_USER"
-          install -d -m 0700 "$HOME/.docker"
-          printf '%s:%s' "$MITOSU_REGISTRY_USER" "$GH_TOKEN" \
-            | base64 | tr -d '\n' \
-            | jq -Rs '{auths: {"ghcr.io": {auth: .}}}' \
-            > "$HOME/.docker/config.json"
-          chmod 0600 "$HOME/.docker/config.json"
-
       - name: Attest published image provenance
         id: provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
@@ -194,14 +311,20 @@ jobs:
           subject-digest: ${{ steps.report.outputs.subject_digest }}
           push-to-registry: true
 
-      - name: Record provenance in immutable release report
+      - name: Verify and record provenance in immutable release report
         env:
+          HOME: ${{ runner.temp }}/mitosu-attest-${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ATTESTATION_ID: ${{ steps.provenance.outputs.attestation-id }}
           ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
           REPORT_PATH: ${{ steps.report.outputs.path }}
+          SUBJECT_NAME: ${{ steps.report.outputs.subject_name }}
+          SUBJECT_DIGEST: ${{ steps.report.outputs.subject_digest }}
         run: |
           test -n "$ATTESTATION_ID"
           test -n "$ATTESTATION_URL"
+          gh attestation verify "oci://$SUBJECT_NAME@$SUBJECT_DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --signer-digest "$GITHUB_WORKFLOW_SHA"
           chmod u+w "$REPORT_PATH"
           jq -S \
             --arg id "$ATTESTATION_ID" \

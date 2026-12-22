@@ -7,6 +7,7 @@
   "architecture": "amd64",
   "development_profile": "rust",
   "runner_protocol": "mitosu.runner.v1",
+  "runner_transport": "Noise_NKpsk0+hfs_25519+MLKEM1024_ChaChaPoly_BLAKE2s",
   "runner_source_digest": "ghcr.io/mitosu-cloud/mitosurunner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "tool_user": {
     "name": "mitosu",
