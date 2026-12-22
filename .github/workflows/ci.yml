@@ -51,12 +51,20 @@ jobs:
           make lint
 
       - name: Resolve matrix report
-        run: ./scripts/resolve-matrix.sh --output /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}/reports/resolved-matrix.json
+        run: |
+          report="$MITOSU_BUILD_ROOT/reports/resolved-matrix.json"
+          ./scripts/resolve-matrix.sh --output "$report"
+          {
+            printf '### Runtime image matrix\n\n```json\n'
+            cat "$report"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload resolved matrix
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: resolved-matrix
-          path: /tmp/mitosu-runner-os-images-${{ github.run_id }}-${{ github.run_attempt }}/reports/resolved-matrix.json
+          path: ${{ env.MITOSU_BUILD_ROOT }}/reports/resolved-matrix.json
           if-no-files-found: error
           retention-days: 7
