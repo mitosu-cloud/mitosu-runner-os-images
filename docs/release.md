@@ -233,12 +233,13 @@ already-pinned configurations.
 ## Protected release environment
 
 Create a GitHub environment named `runtime-release` in this public repository.
-Configure required reviewers and restrict deployment to the protected release
-branch. The current single-maintainer environment requires `edhemphill` and
-allows self-review; after a second trusted reviewer or team is added, prevent
-self-review to obtain a two-person release gate. Enable immutable releases in the repository
-settings so published tags and assets cannot be changed or deleted. The
-workflow checks that setting before it accepts a candidate. Provision both signing secrets in the protected environment.
+Restrict deployment to `main` and configure a trusted second reviewer or team.
+Enable **Prevent self-review** and disable administrator bypass. The runner and
+workload image publishers and the runtime-pack signer read these settings
+before they handle registry credentials or signing keys. Enable immutable
+releases in the repository settings. The runtime-pack workflow checks that
+setting before it accepts a candidate. Provision both signing secrets in the
+protected environment.
 
 - environment secret `MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM`, containing one
   persistent Ed25519 private key in PEM form.

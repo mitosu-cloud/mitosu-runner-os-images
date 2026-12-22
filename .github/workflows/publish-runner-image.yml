@@ -74,6 +74,9 @@ jobs:
           printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
           printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-runner-promotion.XXXXXXXX)" >> "$GITHUB_ENV"
 
+      - name: Verify independent release review settings
+        run: bash scripts/verify-runtime-release-environment.sh
+
       - name: Download and verify the runner archive
         env:
           CANDIDATE_ASSET_URL: ${{ inputs.candidate_asset_url }}

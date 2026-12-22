@@ -20,6 +20,51 @@ pass() {
   printf 'ok - %s\n' "$1"
 }
 
+policy_fixture="$staging/runtime-release-policy.json"
+policy_tools="$staging/policy-tools"
+mkdir -m 0700 -- "$policy_tools"
+cat >"$policy_tools/curl" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == --disable && ${!#} == https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/environments/runtime-release ]]
+[[ -z ${GH_TOKEN+x} && -z ${GITHUB_TOKEN+x} ]]
+[[ $POLICY_RESPONSE != unavailable ]] || exit 22
+printf '%s\n' "$POLICY_RESPONSE"
+MOCK
+chmod 0700 "$policy_tools/curl"
+cat >"$policy_fixture" <<'JSON'
+{
+  "name": "runtime-release",
+  "can_admins_bypass": false,
+  "protection_rules": [
+    {
+      "type": "required_reviewers",
+      "prevent_self_review": true,
+      "reviewers": [{"type": "Team", "reviewer": {"id": 42}}]
+    }
+  ]
+}
+JSON
+check_review_policy() {
+  env -i PATH="$policy_tools:$PATH" POLICY_RESPONSE="$1" GITHUB_REF="$2" \
+    GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
+    bash "$REPOSITORY_ROOT/scripts/verify-runtime-release-environment.sh"
+}
+check_review_policy "$(cat "$policy_fixture")" refs/heads/main >/dev/null ||
+  fail 'the required runtime review policy was refused'
+for change in '.can_admins_bypass = true' 'del(.can_admins_bypass)' \
+  '.protection_rules[0].prevent_self_review = false' '.protection_rules[0].reviewers = []'; do
+  if check_review_policy "$(jq -c "$change" "$policy_fixture")" refs/heads/main >/dev/null 2>&1; then
+    fail "an unsafe runtime review policy passed: $change"
+  fi
+done
+if check_review_policy unavailable refs/heads/main >/dev/null 2>&1 ||
+  check_review_policy '{"name":"runtime-release"}' refs/heads/main >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")" refs/heads/security/post-quantum >/dev/null 2>&1; then
+  fail 'missing runtime review evidence or an alternate branch passed the check'
+fi
+pass 'runtime publication refuses an absent or bypassable independent review policy'
+
 python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import runpy
 import struct
@@ -1373,12 +1418,13 @@ awk '
   job == "qualify-runtime-pack:" && /environment:|: write/ { privileged=1 }
   job == "sign-runtime-pack:" && /runs-on: \[self-hosted, Linux, ARM64, runtime-pack-sign\]$/ { signer=1 }
   job == "sign-runtime-pack:" && /environment: runtime-release/ { protected=1 }
+  job == "sign-runtime-pack:" && /scripts\/verify-runtime-release-environment.sh/ { review_check=NR }
   job == "sign-runtime-pack:" && /needs: qualify-runtime-pack/ { depends=1 }
   job == "sign-runtime-pack:" && /docker|GH_TOKEN:|packages:|: write|candidate\.tar/ { privileged=1 }
   job == "sign-runtime-pack:" && /QUALIFIED_MANIFEST_SHA512/ { qualified_hash++ }
   /secrets\.MITOSU_RUNTIME_PACK_.*SIGNING_KEY_PEM/ {
     key_count++
-    if (job != "sign-runtime-pack:") leaked=1
+    if (job != "sign-runtime-pack:" || !review_check || review_check >= NR) leaked=1
   }
   job == "assemble-runtime-pack:" && /needs: \[validate-candidate, qualify-runtime-pack, sign-runtime-pack\]/ { assembly=1 }
   job == "assemble-runtime-pack:" && /environment:|: write|GH_TOKEN:/ { privileged=1 }
@@ -1481,6 +1527,7 @@ awk '
   /^      - name:/ { publication = ($0 == "      - name: Publish the approved runner by digest") }
   /^    environment: runtime-release$/ { environment = NR }
   /^      packages: write$/ { registry = NR }
+  /scripts\/verify-runtime-release-environment.sh/ { review_check = NR }
   /name: Download and verify the runner archive/ { download = NR }
   publication && /RUNNER_LOCK_PROOF_B64:/ { proof = NR }
   publication && /scripts\/publish-runner-image.sh/ { push = NR }
@@ -1490,7 +1537,7 @@ awk '
   readback && /--src-authfile/ { authenticated = NR }
   readback && /verify-runner-images.py verify-archive/ { verified = NR }
   END {
-    exit !(environment && environment < registry && registry < download &&
+    exit !(environment && environment < registry && registry < review_check && review_check < download &&
       download < proof && proof < push && push < readback && readback < reader &&
       reader < authenticated && authenticated < verified && !extra_access)
   }
@@ -1551,12 +1598,13 @@ awk '
   /^  publish:/ { publish = NR }
   /environment: runtime-release/ { environment = NR; environments++ }
   /packages: write/ { credentials = NR; writers++ }
+  /scripts\/verify-runtime-release-environment.sh/ { review_check = NR }
   /name: Authenticate the independently approved runner lock/ { approval = NR }
   /name: Verify every native image before publication/ { verification = NR }
   /name: Publish verified manifests and read back immutable digests/ { upload = NR }
   END {
     exit !(build && build < publish && publish < environment && environment < credentials &&
-      credentials < approval && approval < verification && verification < upload &&
+      credentials < review_check && review_check < approval && approval < verification && verification < upload &&
       environments == 1 && writers == 1)
   }
 ' "$publish_workflow" || fail 'native workload build and verification must precede protected publication'

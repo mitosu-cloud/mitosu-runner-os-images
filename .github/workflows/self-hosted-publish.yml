@@ -211,11 +211,14 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          ./scripts/install-hosted-ubuntu-packages.sh build-essential python3-jsonschema skopeo
+          ./scripts/install-hosted-ubuntu-packages.sh build-essential curl jq python3-jsonschema skopeo
           ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
           printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
           printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
           printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-workload.XXXXXXXX)" >> "$GITHUB_ENV"
+
+      - name: Verify independent release review settings
+        run: bash scripts/verify-runtime-release-environment.sh
 
       - name: Authenticate the independently approved runner lock
         env:
