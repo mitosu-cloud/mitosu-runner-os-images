@@ -373,6 +373,9 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           ./scripts/install-hosted-ubuntu-packages.sh build-essential ca-certificates curl jq perl python3-jsonschema
 
+      - name: Verify independent release review settings
+        run: bash scripts/verify-runtime-release-environment.sh
+
       - name: Install pinned ML-DSA-capable OpenSSL
         run: |
           ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
