@@ -21,49 +21,109 @@ pass() {
 }
 
 policy_fixture="$staging/runtime-release-policy.json"
+branch_fixture="$staging/runtime-release-branches.json"
 policy_tools="$staging/policy-tools"
 mkdir -m 0700 -- "$policy_tools"
 cat >"$policy_tools/curl" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $1 == --disable && ${!#} == https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/environments/runtime-release ]]
-[[ -z ${GH_TOKEN+x} && -z ${GITHUB_TOKEN+x} ]]
-[[ $POLICY_RESPONSE != unavailable ]] || exit 22
-printf '%s\n' "$POLICY_RESPONSE"
+[[ $1 == --disable && -z ${GH_TOKEN+x} && -z ${GITHUB_TOKEN+x} ]]
+case ${!#} in
+  https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/environments/runtime-release)
+    [[ $POLICY_RESPONSE != unavailable ]] || exit 22
+    printf '%s\n' "$POLICY_RESPONSE"
+    ;;
+  https://api.github.com/repos/mitosu-cloud/mitosu-runner-os-images/environments/runtime-release/deployment-branch-policies)
+    [[ $BRANCH_POLICY_RESPONSE != unavailable ]] || exit 22
+    printf '%s\n' "$BRANCH_POLICY_RESPONSE"
+    ;;
+  *) exit 1 ;;
+esac
 MOCK
 chmod 0700 "$policy_tools/curl"
 cat >"$policy_fixture" <<'JSON'
 {
+  "id": 24126755831,
   "name": "runtime-release",
   "can_admins_bypass": false,
+  "deployment_branch_policy": {
+    "protected_branches": false,
+    "custom_branch_policies": true
+  },
   "protection_rules": [
-    {
-      "type": "required_reviewers",
-      "prevent_self_review": true,
-      "reviewers": [{"type": "Team", "reviewer": {"id": 42}}]
-    }
+    {"type": "required_reviewers", "prevent_self_review": false,
+      "reviewers": [{"type": "User", "reviewer": {"id": 1031878, "login": "edhemphill"}}]},
+    {"type": "branch_policy"}
   ]
+}
+JSON
+cat >"$branch_fixture" <<'JSON'
+{
+  "total_count": 1,
+  "branch_policies": [{"id": 62842762, "name": "main", "type": "branch"}]
 }
 JSON
 check_review_policy() {
   env -i PATH="$policy_tools:$PATH" POLICY_RESPONSE="$1" GITHUB_REF="$2" \
+    BRANCH_POLICY_RESPONSE="${3-$(cat "$branch_fixture")}" \
+    GITHUB_ACTOR_ID="${4-1031878}" GITHUB_ACTOR="${5-edhemphill}" \
+    GITHUB_TRIGGERING_ACTOR="${6-edhemphill}" GITHUB_EVENT_NAME="${7-workflow_dispatch}" \
     GITHUB_REPOSITORY=mitosu-cloud/mitosu-runner-os-images \
     bash "$REPOSITORY_ROOT/scripts/verify-runtime-release-environment.sh"
 }
 check_review_policy "$(cat "$policy_fixture")" refs/heads/main >/dev/null ||
-  fail 'the required runtime review policy was refused'
-for change in '.can_admins_bypass = true' 'del(.can_admins_bypass)' \
-  '.protection_rules[0].prevent_self_review = false' '.protection_rules[0].reviewers = []'; do
+  fail 'the approved greenfield operator policy was refused'
+for change in '.id = 1' 'del(.id)' '.name = "other"' \
+  '.can_admins_bypass = true' 'del(.can_admins_bypass)' \
+  '.deployment_branch_policy.protected_branches = true' \
+  '.deployment_branch_policy.custom_branch_policies = false' \
+  'del(.deployment_branch_policy)' '.protection_rules = []' \
+  '.protection_rules[0].prevent_self_review = true' \
+  'del(.protection_rules[0].prevent_self_review)' \
+  '.protection_rules[0].reviewers = []' \
+  '.protection_rules[0].reviewers[0].type = "Team"' \
+  '.protection_rules[0].reviewers[0].reviewer.id = 1' \
+  '.protection_rules[0].reviewers[0].reviewer.login = "x85446"' \
+  '.protection_rules[0].reviewers += [{"type":"User","reviewer":{"id":2,"login":"other"}}]' \
+  '.protection_rules |= map(select(.type != "branch_policy"))' \
+  '.protection_rules += [{"type":"required_reviewers","prevent_self_review":false,"reviewers":[]}]'; do
   if check_review_policy "$(jq -c "$change" "$policy_fixture")" refs/heads/main >/dev/null 2>&1; then
-    fail "an unsafe runtime review policy passed: $change"
+    fail "an unapproved runtime environment policy passed: $change"
   fi
 done
+for change in '.total_count = 2' '.total_count = "1"' '.branch_policies = []' \
+  '.branch_policies[0].id = 1' '.branch_policies[0].name = "*"' \
+  '.branch_policies[0].name = "release/*"' '.branch_policies[0].type = "tag"' \
+  '.branch_policies += [{"id":2,"name":"other","type":"branch"}] | .total_count = 2'; do
+  if check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(jq -c "$change" "$branch_fixture")" >/dev/null 2>&1; then
+    fail "an unapproved runtime branch policy passed: $change"
+  fi
+done
+for actor_id in '' 0 1031878.0 ' 1031878'; do
+  if check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(cat "$branch_fixture")" "$actor_id" >/dev/null 2>&1; then
+    fail 'an unapproved operator identity passed the runtime policy'
+  fi
+done
+if check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(cat "$branch_fixture")" 1031878 x85446 >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(cat "$branch_fixture")" 1031878 edhemphill x85446 >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(cat "$branch_fixture")" 1031878 edhemphill edhemphill push >/dev/null 2>&1; then
+  fail 'a different operator, rerun author or event passed the runtime policy'
+fi
 if check_review_policy unavailable refs/heads/main >/dev/null 2>&1 ||
   check_review_policy '{"name":"runtime-release"}' refs/heads/main >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")$(cat "$policy_fixture")" refs/heads/main >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")" refs/heads/main unavailable >/dev/null 2>&1 ||
+  check_review_policy "$(cat "$policy_fixture")" refs/heads/main \
+    "$(cat "$branch_fixture")$(cat "$branch_fixture")" >/dev/null 2>&1 ||
   check_review_policy "$(cat "$policy_fixture")" refs/heads/security/post-quantum >/dev/null 2>&1; then
-  fail 'missing runtime review evidence or an alternate branch passed the check'
+  fail 'missing, ambiguous or alternate-branch runtime policy evidence passed'
 fi
-pass 'runtime publication refuses an absent or bypassable independent review policy'
+pass 'runtime publication requires the pinned greenfield operator and exact main-only environment'
 
 python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" <<'PY'
 import runpy

@@ -21,12 +21,23 @@ registry credentials. They validate contracts, lint shell, build changed matrix
 entries without publishing, run native smoke tests for the host architecture,
 and label any cross-architecture result as emulated.
 
-Publication is restricted to the `runtime-release` environment. Its required
-reviewers approve the exact source revision and dispatch inputs before any job
-that can publish or use the runtime-pack signing key proceeds. Image jobs
-rebuild a clean source revision, publish by digest, and use GitHub OIDC to put
-build provenance beside the resulting OCI manifest. Runtime-pack jobs verify
-that provenance before signing.
+Publication is restricted to the existing `runtime-release` environment and
+the approved greenfield operator, `edhemphill` (user ID `1031878`). That operator
+dispatches `main` and approves its protected jobs. The runtime verifier refuses
+a rerun initiated by another user. The environment retains the pinned operator
+as its sole required approver and permits that operator to approve its own
+jobs. A second person is optional. Administrator bypass remains disabled,
+and the verifier pins the environment identity and its exact main-only branch
+policy. Image jobs rebuild a clean source revision, publish
+by digest, and use GitHub OIDC to put build provenance beside the resulting OCI
+manifest. Runtime-pack jobs verify that provenance before signing.
+
+The separate ML-DSA-87 release-approval signature remains mandatory. Its key
+must remain distinct from the pack-signing key, even when the approved operator
+controls both roles. Every artifact digest, source revision, staging-run and
+provenance check still applies. Source review and publication authorization are
+separate; an approved source merge does not authorize uploading an unsigned
+candidate or activating a release.
 
 Dispatch candidate staging and workload publication from the revision being
 reviewed. Their `source_sha` inputs must match the workflow commit. Both
@@ -232,14 +243,23 @@ already-pinned configurations.
 
 ## Protected release environment
 
-Create a GitHub environment named `runtime-release` in this public repository.
-Restrict deployment to `main` and configure a trusted second reviewer or team.
-Enable **Prevent self-review** and disable administrator bypass. The runner and
-workload image publishers and the runtime-pack signer read these settings
-before they handle registry credentials or signing keys. Enable immutable
-releases in the repository settings. The runtime-pack workflow checks that
-setting before it accepts a candidate. Provision both signing secrets in the
-protected environment.
+Use the existing GitHub environment `runtime-release` (ID `24126755831`) in
+this public repository. Keep its custom deployment policy restricted to the
+existing `main` branch policy (ID `62842762`, type `branch`) and administrator
+bypass disabled. Keep `edhemphill` (user ID `1031878`, type `User`) as the sole
+required approver and disable **Prevent self-review**. This preserves explicit
+operator approval while allowing the same person to dispatch and approve;
+a second reviewer is optional. The verifier rejects a different environment,
+extra allowed branches, tag policies, a different required approver, another
+dispatcher or another rerun author. Apply this live
+policy only as part of an explicitly authorized release activation; the source
+change alone does not modify the environment or publish artifacts.
+
+The runner and workload image publishers and the runtime-pack signer verify
+these settings before they handle registry credentials or signing keys.
+Enable immutable releases in the repository settings. The runtime-pack workflow
+checks that setting before it accepts a candidate. Provision both signing
+secrets in the protected environment.
 
 - environment secret `MITOSU_RUNTIME_PACK_SIGNING_KEY_PEM`, containing one
   persistent Ed25519 private key in PEM form.
