@@ -1,4 +1,38 @@
 {
   "source_revision": "f43bdf51b31d783d3f10fafb0a0fa8ffa6d02efa",
-  "release": null
+  "release": {
+    "images": {
+      "sandbox": {
+        "index_digest": "sha256:32d2559a425d2fcf5cf2d5370f0aef140c1054d60fec87c8153027bce9c984f9",
+        "index_reference": "ghcr.io/mitosu-cloud/openshell-sandbox@sha256:32d2559a425d2fcf5cf2d5370f0aef140c1054d60fec87c8153027bce9c984f9",
+        "manifests": {
+          "amd64": "sha256:7c65bab97fbb01252586da1a73f057ee65584d7a0ed98bc02c5a80231a599f0d",
+          "arm64": "sha256:127fb16dc4d5df53a4ec310bfabc0786bdb1fc468b6e47c90f9dd34d3e8e5952"
+        },
+        "provenance": {
+          "attestation_id": "89423257",
+          "type": "github-build-provenance",
+          "url": "https://github.com/mitosu-cloud/mitosu-runner-os-images/attestations/89423257"
+        },
+        "repository": "ghcr.io/mitosu-cloud/openshell-sandbox"
+      },
+      "supervisor": {
+        "index_digest": "sha256:904f9ba2e62f41fae8eb49813b300d2391d27993525953f687a07272d8a6ae96",
+        "index_reference": "ghcr.io/mitosu-cloud/openshell-supervisor@sha256:904f9ba2e62f41fae8eb49813b300d2391d27993525953f687a07272d8a6ae96",
+        "manifests": {
+          "amd64": "sha256:390aac88bd2318531c9d1ec6976f562fb34828b8c06ab91ecffccf3f51facbc1",
+          "arm64": "sha256:d1a33fa68dfda7fd504461ad6771ec767986eda6db39393a24ca06808fb0d7cb"
+        },
+        "provenance": {
+          "attestation_id": "89423198",
+          "type": "github-build-provenance",
+          "url": "https://github.com/mitosu-cloud/mitosu-runner-os-images/attestations/89423198"
+        },
+        "repository": "ghcr.io/mitosu-cloud/openshell-supervisor"
+      }
+    },
+    "release_tag": "pq-20261230-control",
+    "schema_version": 1,
+    "source_revision": "f43bdf51b31d783d3f10fafb0a0fa8ffa6d02efa"
+  }
 }
