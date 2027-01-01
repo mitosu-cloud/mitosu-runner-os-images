@@ -118,6 +118,26 @@ class RepairBoundaries(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     host.command(["/existing/limactl", *arguments], managed_vm_start=True)
 
+    def test_cache_quarantine_preserves_bytes_and_refuses_redirects(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            cache = root / "cache"
+            cache.mkdir()
+            (cache / "state").write_bytes(b"preserved-cache")
+            saved = Path(linux.quarantine_owned_directory(cache, "1234-1"))
+            self.assertFalse(cache.exists())
+            self.assertEqual((saved / "state").read_bytes(), b"preserved-cache")
+            cache.mkdir()
+            with self.assertRaises(ValueError):
+                linux.quarantine_owned_directory(cache, "1234-1")
+            cache.rmdir()
+            cache.symlink_to(saved, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                linux.quarantine_owned_directory(cache, "1234-2")
+            with self.assertRaises(ValueError):
+                linux.quarantine_owned_directory(cache, "../escape")
+            self.assertEqual((saved / "state").read_bytes(), b"preserved-cache")
+
     def test_registration_and_unrelated_environment_values_stay_fixed(self):
         original = {"workFolder": repair.OLD_ROOT, "fixture_identity": 123, "fixture_url": "https://example.invalid/"}
         result = json.loads(repair.runner_settings(json.dumps(original).encode()))

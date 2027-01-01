@@ -172,7 +172,83 @@ def workspace_status(directory, prepare=False):
             "kvm_device_present": Path("/dev/kvm").is_char_device(),
             "configuration_changed": prepare, "other_runner_registrations_modified": False,
             "credentials_modified": False, "dns_changed": False,
+            "cache_bucket_metadata": directory_metadata(CACHE_BUCKET),
+            "cache_parent_metadata": directory_metadata(CACHE_BUCKET.parent),
+            "tool_directory_metadata": directory_metadata(Path(NEW_ROOT) / "_tool"),
+            "native_jobs_idle": idle(),
             "result": "success" if not prepare or present and status.get("ActiveState") == "active" else "failure"}
+
+
+CACHE_BUCKET = Path("/Volumes/scratch/runner-caches/linux/mitosu")
+
+
+def directory_metadata(path):
+    try:
+        value = path.lstat()
+        return {"exists": True, "uid": value.st_uid, "mode": oct(stat.S_IMODE(value.st_mode)),
+                "directory": stat.S_ISDIR(value.st_mode), "symlink": stat.S_ISLNK(value.st_mode)}
+    except FileNotFoundError:
+        return {"exists": False}
+
+
+def quarantine_owned_directory(path, identifier):
+    if len(identifier.split("-")) != 2 or not all(value.isdigit() for value in identifier.split("-")):
+        raise ValueError("Use an exact cache maintenance run and attempt")
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.fstat(descriptor).st_uid not in (0, os.getuid()):
+            raise ValueError("Preserve cache parents owned by another identity")
+        try:
+            value = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(value.st_mode) or value.st_uid != os.getuid():
+            raise ValueError("Quarantine only the existing owner-controlled cache directory")
+        target = "." + path.name + ".unqualified-" + identifier
+        try:
+            os.stat(target, dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("Preserve the existing cache quarantine")
+        os.rename(path.name, target, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+        return str(path.with_name(target))
+    finally:
+        os.close(descriptor)
+
+
+def reset_cache(directory, identifier):
+    before = workspace_status(directory)
+    if not idle():
+        raise ValueError("Reset only Mitosu cache while native jobs are idle")
+    targets = (Path(NEW_ROOT) / "_tool", CACHE_BUCKET)
+    for path in targets:
+        info = directory_metadata(path)
+        if info["exists"] and (not info["directory"] or info["symlink"] or info["uid"] != os.getuid()):
+            raise ValueError("Preserve a cache directory with unexpected ownership or type")
+    checkpoint = Path.home() / ".local/share/runner-storage/mitosu-cache-maintenance" / identifier
+    checkpoint.mkdir(parents=True, mode=0o700, exist_ok=False)
+    checkpoint.chmod(0o700)
+    record = {"operation": "reset-cache", "quarantines": [], "cache_bucket": str(CACHE_BUCKET),
+              "configuration_changed": False, "cache_state_changed": False,
+              "cache_helper_unchanged": True, "credentials_modified": False, "dns_changed": False}
+    service("stop")
+    try:
+        for path in targets:
+            saved = quarantine_owned_directory(path, identifier)
+            if saved:
+                record["quarantines"].append(saved)
+                record["cache_state_changed"] = True
+        CACHE_BUCKET.mkdir(mode=0o700)
+        result = workspace_status(directory, prepare=True)
+        record.update(result, operation="reset-cache", cache_state_changed=True,
+                      cache_bucket_reset=True, cache_helper_unchanged=before["cache_helper_unchanged"],
+                      other_cache_namespaces_modified=False)
+    finally:
+        (checkpoint / "receipt.json").write_text(json.dumps(record, indent=2) + "\n")
+        (checkpoint / "receipt.json").chmod(0o600)
+        service("start")
+    return record
 
 
 def main():
@@ -180,6 +256,14 @@ def main():
         raise SystemExit("Use the inspected native Ubuntu identity")
     if platform.node() not in ("lima-ubuntu", "lima-ubuntu-m5studio"):
         raise SystemExit("Use the inspected Ubuntu VM")
+    if len(sys.argv) == 4 and sys.argv[1] == "reset-cache":
+        _, mode, baseline, identifier = sys.argv
+        if any(len(value.split("-")) != 2 or not all(part.isdigit() for part in value.split("-"))
+               for value in (baseline, identifier)):
+            raise SystemExit("Use exact successful maintenance and cache reset identities")
+        directory = Path.home() / ".local/share/runner-storage/mitosu-native-repair" / baseline
+        print(json.dumps(reset_cache(directory, identifier)))
+        return
     mode, identifier = sys.argv[1:]
     if mode not in ("check", "apply", "restore", "verify", "idle", "status", "prepare-directories") or not all(
             value.isdigit() for value in identifier.split("-")):

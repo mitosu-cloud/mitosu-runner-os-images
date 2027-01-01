@@ -43,7 +43,7 @@ def atomic(path, data, mode):
 
 def main():
     operation = os.environ.get("REPAIR_OPERATION", "check")
-    if (operation not in ("check", "apply", "status", "prepare-directories", "resume") or platform.system() != "Darwin"
+    if (operation not in ("check", "apply", "status", "prepare-directories", "resume", "reset-cache") or platform.system() != "Darwin"
             or platform.machine() != "arm64" or os.environ.get("RUNNER_NAME") != "mac-studio-m5-macos"
             or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -82,9 +82,12 @@ def main():
                + ", 'repair_linux_worker', 'exec'),{'__name__':'__main__'})\n")
 
     def guest(mode, selected_identifier=identifier):
-        return json.loads(command([cli, "shell", "ubuntu", "--", "python3", "-c", program, mode, selected_identifier]))
+        arguments = [cli, "shell", "ubuntu", "--", "python3", "-c", program, mode, selected_identifier]
+        if mode == "reset-cache":
+            arguments.append(identifier)
+        return json.loads(command(arguments))
 
-    if operation in ("status", "prepare-directories", "resume"):
+    if operation in ("status", "prepare-directories", "resume", "reset-cache"):
         baseline = os.environ.get("MAINTENANCE_BASELINE", "53143096624-1")
         if len(baseline.split("-")) != 2 or not all(value.isdigit() for value in baseline.split("-")):
             raise SystemExit("Use the exact successful maintenance run and attempt")

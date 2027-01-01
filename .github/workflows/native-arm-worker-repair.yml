@@ -6,7 +6,7 @@ on:
       operation:
         description: Check the prepared repair or apply it while the VM is idle
         type: choice
-        options: [check, apply, status, prepare-directories, resume]
+        options: [check, apply, status, prepare-directories, resume, reset-cache]
         default: check
       baseline:
         description: Successful maintenance run and attempt for applied-workspace status
