@@ -6,8 +6,12 @@ on:
       operation:
         description: Check the prepared repair or apply it while the VM is idle
         type: choice
-        options: [check, apply]
+        options: [check, apply, status, prepare-directories]
         default: check
+      baseline:
+        description: Successful maintenance run and attempt for applied-workspace status
+        type: string
+        default: '53143096624-1'
 
 permissions:
   contents: read
@@ -32,6 +36,7 @@ jobs:
       - name: Check or apply the bounded native worker repair
         env:
           REPAIR_OPERATION: ${{ inputs.operation }}
+          MAINTENANCE_BASELINE: ${{ inputs.baseline }}
         run: python3 -B scripts/repair-native-arm-worker.py
       - name: Retain the bounded repair receipt
         if: always()

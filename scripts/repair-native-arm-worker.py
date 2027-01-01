@@ -38,7 +38,7 @@ def atomic(path, data, mode):
 
 def main():
     operation = os.environ.get("REPAIR_OPERATION", "check")
-    if (operation not in ("check", "apply") or platform.system() != "Darwin"
+    if (operation not in ("check", "apply", "status", "prepare-directories") or platform.system() != "Darwin"
             or platform.machine() != "arm64" or os.environ.get("RUNNER_NAME") != "mac-studio-m5-macos"
             or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -72,8 +72,23 @@ def main():
                "sys.modules['native_worker_repair']=m\nexec(compile(" + repr(linux)
                + ", 'repair_linux_worker', 'exec'),{'__name__':'__main__'})\n")
 
-    def guest(mode):
-        return json.loads(command([cli, "shell", "ubuntu", "--", "python3", "-c", program, mode, identifier]))
+    def guest(mode, selected_identifier=identifier):
+        return json.loads(command([cli, "shell", "ubuntu", "--", "python3", "-c", program, mode, selected_identifier]))
+
+    if operation in ("status", "prepare-directories"):
+        baseline = os.environ.get("MAINTENANCE_BASELINE", "53143096624-1")
+        if len(baseline.split("-")) != 2 or not all(value.isdigit() for value in baseline.split("-")):
+            raise SystemExit("Use the exact successful maintenance run and attempt")
+        facts = guest(operation, baseline)
+        report = {"operation": operation, "host_chip": chip, "vm": "ubuntu", "baseline": baseline,
+                  "guest": facts, "configuration_changed": facts["configuration_changed"],
+                  "dns_changed": False, "native_workloads_qualified": False}
+        output = Path(os.environ["RUNNER_TEMP"]) / "native-worker-repair-report.json"
+        output.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2), flush=True)
+        if facts["result"] != "success":
+            raise SystemExit("Workspace directories prepared; preserve the listener status for review")
+        return
 
     with tempfile.TemporaryDirectory(prefix="native-worker-check-") as work:
         source = Path(work) / "hardware.swift"

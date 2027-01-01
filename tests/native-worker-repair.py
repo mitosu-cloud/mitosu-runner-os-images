@@ -83,6 +83,23 @@ class RepairBoundaries(unittest.TestCase):
             self.assertEqual(targets["runner"].read_bytes(), b"runner-after")
             self.assertEqual(targets["environment"].read_text(), "external-edit")
 
+    def test_workspace_directory_creation_keeps_the_owned_boundary(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / "workspace"
+            root.mkdir(mode=0o700)
+            outside = Path(work) / "outside"
+            outside.mkdir()
+            (root / "redirect").symlink_to(outside, target_is_directory=True)
+            with mock.patch.object(linux, "NEW_ROOT", str(root)):
+                self.assertFalse(linux.workspace_directory(root / "tmp"))
+                self.assertTrue(linux.workspace_directory(root / "tmp", create=True))
+                self.assertTrue(linux.workspace_directory(root / "tmp"))
+                for path in (outside / "escape", root / ".." / "escape", root / "redirect" / "escape"):
+                    with self.assertRaises((ValueError, OSError)):
+                        linux.workspace_directory(path, create=True)
+            self.assertFalse((outside / "escape").exists())
+            self.assertEqual((root / "tmp").stat().st_mode & 0o777, 0o700)
+
     def test_registration_and_unrelated_environment_values_stay_fixed(self):
         original = {"workFolder": repair.OLD_ROOT, "fixture_identity": 123, "fixture_url": "https://example.invalid/"}
         result = json.loads(repair.runner_settings(json.dumps(original).encode()))
