@@ -15,6 +15,10 @@ linux_spec = importlib.util.spec_from_file_location("linux_repair", Path(__file_
 linux = importlib.util.module_from_spec(linux_spec)
 linux_spec.loader.exec_module(linux)
 
+host_spec = importlib.util.spec_from_file_location("host_repair", Path(__file__).resolve().parents[1] / "scripts/repair-native-arm-worker.py")
+host = importlib.util.module_from_spec(host_spec)
+host_spec.loader.exec_module(host)
+
 
 class RepairBoundaries(unittest.TestCase):
     def test_only_native_virtualization_setting_changes(self):
@@ -99,6 +103,20 @@ class RepairBoundaries(unittest.TestCase):
                         linux.workspace_directory(path, create=True)
             self.assertFalse((outside / "escape").exists())
             self.assertEqual((root / "tmp").stat().st_mode & 0o777, 0o700)
+
+    def test_only_the_fixed_managed_vm_has_an_independent_lifetime(self):
+        completed = mock.Mock(returncode=0, stdout="ready", stderr="")
+        with mock.patch.dict(host.os.environ, {"RUNNER_TRACKING_ID": "fixture", "KEEP_THIS": "value"}), \
+                mock.patch.object(host.subprocess, "run", return_value=completed) as run:
+            host.command(["/existing/limactl", "list", "--json"])
+            self.assertIsNone(run.call_args.kwargs["env"])
+            host.command(["/existing/limactl", "start", "--tty=false", "ubuntu"], managed_vm_start=True)
+            environment = run.call_args.kwargs["env"]
+            self.assertNotIn("RUNNER_TRACKING_ID", environment)
+            self.assertEqual(environment["KEEP_THIS"], "value")
+            for arguments in (["start", "--tty=false", "another"], ["shell", "ubuntu"]):
+                with self.assertRaises(ValueError):
+                    host.command(["/existing/limactl", *arguments], managed_vm_start=True)
 
     def test_registration_and_unrelated_environment_values_stay_fixed(self):
         original = {"workFolder": repair.OLD_ROOT, "fixture_identity": 123, "fixture_url": "https://example.invalid/"}
