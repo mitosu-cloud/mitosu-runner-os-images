@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import plistlib
 import re
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ import tempfile
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 SOURCE_COMMIT = re.compile(r"[0-9a-f]{40}")
+KERNEL_SECURITY = runpy.run_path(str(Path(__file__).with_name("guest_kernel_security.py")))
 RUNTIME_LIBRARIES = {
     "linux": {"libkrun.so.zst", "libkrunfw.so.5.zst"},
     "macos": {"libkrun.dylib.zst", "libkrunfw.5.dylib.zst"},
@@ -302,6 +304,8 @@ def verify_mode_a(pack, manifest, os_name, architecture, *, verify_signatures):
         binary = expand_artifact(pack, library, MAX_EMBEDDED_BYTES)
         verify_native_binary(binary, library["name"], os_name, architecture,
                              shared=True, verify_signatures=verify_signatures)
+        if library["name"] == "libkrunfw":
+            KERNEL_SECURITY["verify_firmware"](binary)
     scoped_sync = binding(pack, manifest, "libkrun_runtime_binding")
     expected_sync = {
         "scoped_sync_abi": 1,
@@ -407,6 +411,8 @@ def main():
     for name in sorted(RUNTIME_LIBRARIES[os_name]):
         verify_native_binary(expanded[name], f"embedded {name.removesuffix('.zst')}",
                              os_name, architecture, shared=True, verify_signatures=args.verify_darwin_signatures)
+        if name.startswith("libkrunfw."):
+            KERNEL_SECURITY["verify_firmware"](expanded[name])
     for name, binary_name in [
         ("openshell-supervisor.zst", "openshell-supervisor"),
         ("openshell-sandbox.zst", "openshell-sandbox"),
