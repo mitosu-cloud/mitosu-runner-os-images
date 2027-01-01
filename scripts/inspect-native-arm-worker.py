@@ -32,11 +32,7 @@ def main():
         raise SystemExit("The existing Lima management CLI is unavailable")
     rows = [json.loads(line) for line in output([cli, "list", "--json"]).splitlines() if line.strip()]
     selected = [row for row in rows if row["name"] == "ubuntu-m5studio"]
-    if len(selected) != 1 or selected[0]["status"] != "Running":
-        raise SystemExit("The existing native Linux worker must already be running")
-    vm = selected[0]
-    if vm.get("arch") != "aarch64" or vm.get("vmType") != "vz":
-        raise SystemExit("The existing Linux worker must use native ARM64 virtualization")
+    vm = selected[0] if len(selected) == 1 else None
     guest = r"""
 import ast,hashlib,json,os,pathlib,platform,stat,subprocess
 root=pathlib.Path('/Volumes/runner-scratch/mitosu-builds')
@@ -58,7 +54,11 @@ for node in ast.walk(ast.parse(hook.read_text())):
 workers=subprocess.run(['pgrep','-x','Runner.Worker'],capture_output=True,text=True)
 print(json.dumps({'architecture':platform.machine(),'uid':os.getuid(),'kvm_device_present':pathlib.Path('/dev/kvm').is_char_device(),'active_workflow_process':workers.returncode==0,'cache_root_exists':root.is_dir(),'jdk_copy_exists':jdk.is_dir(),'jdk_license_metadata':items,'cache_hook_sha512':hashlib.sha512(hook.read_bytes()).hexdigest(),'cache_tar_arguments':tar_calls,'configuration_changed':False}))
 """
-    facts = json.loads(output([cli, "shell", vm["name"], "--", "python3", "-c", guest]))
+    facts = {"inspection_available": False,
+             "reason": "The expected native Linux VM is absent or stopped"}
+    if (vm and vm.get("status") == "Running" and vm.get("arch") == "aarch64"
+            and vm.get("vmType") == "vz"):
+        facts = json.loads(output([cli, "shell", vm["name"], "--", "python3", "-c", guest]))
     with tempfile.TemporaryDirectory(prefix="mitosu-native-hardware-") as work:
         source = Path(work) / "hardware.swift"
         source.write_text("import Virtualization\nif #available(macOS 15.0, *) { print(VZGenericPlatformConfiguration.isNestedVirtualizationSupported) } else { print(false) }\n")
@@ -66,7 +66,9 @@ print(json.dumps({'architecture':platform.machine(),'uid':os.getuid(),'kvm_devic
         if nested not in ("true", "false"):
             raise SystemExit("Unexpected native virtualization capability response")
     print(json.dumps({"host_chip": chip, "host_nested_virtualization_supported": nested == "true",
-                      "vm": {key: vm.get(key) for key in ("name", "status", "arch", "vmType")},
+                      "lima_instances": [{key: row.get(key) for key in ("name", "status", "arch", "vmType")}
+                                         for row in rows],
+                      "vm": {key: vm.get(key) for key in ("name", "status", "arch", "vmType")} if vm else None,
                       "guest": facts, "configuration_changed": False}, indent=2))
 
 
