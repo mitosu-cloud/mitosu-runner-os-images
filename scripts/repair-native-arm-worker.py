@@ -15,8 +15,13 @@ from native_worker_repair import candidate_name, digest, nested_config
 HERE = Path(__file__).resolve().parent
 
 
-def command(args, timeout=60):
-    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout)
+def command(args, timeout=60, managed_vm_start=False):
+    environment = None
+    if managed_vm_start:
+        if args[1:] != ["start", "--tty=false", "ubuntu"]:
+            raise ValueError("Only the existing managed VM may outlive the maintenance job")
+        environment = {key: value for key, value in os.environ.items() if key != "RUNNER_TRACKING_ID"}
+    result = subprocess.run(args, text=True, capture_output=True, timeout=timeout, env=environment)
     if result.returncode:
         last = result.stderr.strip().splitlines()[-1:]
         if last and last[0].startswith(("ValueError: ", "RuntimeError: ")) and len(last[0]) < 180:
@@ -38,7 +43,7 @@ def atomic(path, data, mode):
 
 def main():
     operation = os.environ.get("REPAIR_OPERATION", "check")
-    if (operation not in ("check", "apply", "status", "prepare-directories") or platform.system() != "Darwin"
+    if (operation not in ("check", "apply", "status", "prepare-directories", "resume") or platform.system() != "Darwin"
             or platform.machine() != "arm64" or os.environ.get("RUNNER_NAME") != "mac-studio-m5-macos"
             or os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
@@ -56,9 +61,13 @@ def main():
     rows = [json.loads(line) for line in command([cli, "list", "--json"]).splitlines() if line.strip()]
     selected = [row for row in rows if row["name"] == "ubuntu"]
     if len(selected) != 1 or any(selected[0].get(key) != value for key, value in (
-            ("status", "Running"), ("arch", "aarch64"), ("vmType", "vz"))):
-        raise SystemExit("Use the existing running native Ubuntu VM")
+            ("arch", "aarch64"), ("vmType", "vz"))):
+        raise SystemExit("Use the existing native Ubuntu VM")
     vm = selected[0]
+    if vm.get("status") not in ("Running", "Stopped") and operation != "status":
+        raise SystemExit("Preserve the existing VM while its state is changing")
+    if vm["status"] != "Running" and operation not in ("status", "resume"):
+        raise SystemExit("Use the existing running native Ubuntu VM")
     yaml = Path(vm["dir"]) / "lima.yaml"
     info = yaml.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
@@ -75,19 +84,38 @@ def main():
     def guest(mode, selected_identifier=identifier):
         return json.loads(command([cli, "shell", "ubuntu", "--", "python3", "-c", program, mode, selected_identifier]))
 
-    if operation in ("status", "prepare-directories"):
+    if operation in ("status", "prepare-directories", "resume"):
         baseline = os.environ.get("MAINTENANCE_BASELINE", "53143096624-1")
         if len(baseline.split("-")) != 2 or not all(value.isdigit() for value in baseline.split("-")):
             raise SystemExit("Use the exact successful maintenance run and attempt")
-        facts = guest(operation, baseline)
         report = {"operation": operation, "host_chip": chip, "vm": "ubuntu", "baseline": baseline,
-                  "guest": facts, "configuration_changed": facts["configuration_changed"],
-                  "dns_changed": False, "native_workloads_qualified": False}
+                  "vm_status_before": vm["status"], "vm_status": vm["status"],
+                  "configuration_changed": False, "dns_changed": False,
+                  "native_workloads_qualified": False, "guest_inspection_available": False}
+        if operation == "resume":
+            if vm["status"] != "Stopped":
+                raise SystemExit("Resume only the existing stopped VM")
+            saved = Path.home() / ".local/share/mitosu-native-runner-maintenance" / baseline / "lima.yaml"
+            saved_info = saved.lstat()
+            if (not stat.S_ISREG(saved_info.st_mode) or saved_info.st_uid != os.getuid()
+                    or saved_info.st_nlink != 1 or nested_config(saved.read_bytes()) != original):
+                raise SystemExit("Preserve VM settings changed after the qualified maintenance")
+            command([cli, "start", "--tty=false", "ubuntu"], timeout=360, managed_vm_start=True)
+            live = [json.loads(line) for line in command([cli, "list", "--json"]).splitlines() if line.strip()]
+            resumed = [row for row in live if row["name"] == "ubuntu"]
+            if len(resumed) != 1 or resumed[0]["status"] != "Running" or yaml.read_bytes() != original:
+                raise SystemExit("The existing VM did not resume with unchanged settings")
+            report.update(vm_status="Running", managed_vm_started=True,
+                          job_tracking_id_in_vm_environment=False, vm_config_unchanged=True)
+        if report["vm_status"] == "Running":
+            facts = guest("status" if operation == "resume" else operation, baseline)
+            report.update(guest=facts, guest_inspection_available=True,
+                          configuration_changed=facts["configuration_changed"])
         output = Path(os.environ["RUNNER_TEMP"]) / "native-worker-repair-report.json"
         output.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2), flush=True)
-        if facts["result"] != "success":
-            raise SystemExit("Workspace directories prepared; preserve the listener status for review")
+        if report.get("guest", {}).get("result", "success") != "success":
+            raise SystemExit("Preserve the native workspace status for review")
         return
 
     with tempfile.TemporaryDirectory(prefix="native-worker-check-") as work:
@@ -134,7 +162,7 @@ def main():
         print("Restarting the idle native build VM with nested virtualization enabled.", flush=True)
         command([cli, "stop", "--tty=false", "ubuntu"], timeout=120)
         atomic(yaml, candidate, stat.S_IMODE(info.st_mode))
-        command([cli, "start", "--tty=false", "ubuntu"], timeout=360)
+        command([cli, "start", "--tty=false", "ubuntu"], timeout=360, managed_vm_start=True)
         verified = guest("verify")
         if not verified["kvm_device_present"]:
             command([cli, "shell", "ubuntu", "--", "sudo", "-n", "modprobe", "kvm"])
@@ -162,7 +190,7 @@ def main():
                     row["status"] = "Stopped"
                 if row["status"] == "Stopped":
                     atomic(yaml, original, stat.S_IMODE(info.st_mode))
-                    command([cli, "start", "--tty=false", "ubuntu"], timeout=360)
+                    command([cli, "start", "--tty=false", "ubuntu"], timeout=360, managed_vm_start=True)
             if applied:
                 guest("restore")
             report["rollback_completed"] = True
