@@ -213,7 +213,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           ./scripts/install-hosted-ubuntu-packages.sh build-essential curl jq python3-jsonschema skopeo
           ./scripts/install-pinned-openssl.sh "$RUNNER_TEMP/openssl-pq"
-          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" >> "$GITHUB_PATH"
+          ./scripts/install-pinned-gh.sh "$RUNNER_TEMP/gh-cli"
+          printf '%s\n' "$RUNNER_TEMP/openssl-pq/bin" "$RUNNER_TEMP/gh-cli" >> "$GITHUB_PATH"
           printf 'OPENSSL_CONF=%s\n' "$RUNNER_TEMP/openssl-pq/ssl/openssl.cnf" >> "$GITHUB_ENV"
           printf 'MITOSU_BUILD_ROOT=%s\n' "$(mktemp -d /tmp/mitosu-workload.XXXXXXXX)" >> "$GITHUB_ENV"
 
