@@ -7,6 +7,7 @@ import platform
 import stat
 import subprocess
 import sys
+import time
 
 from native_worker_repair import (CACHE_SHA512, NEW_ROOT, OLD_ROOT, UNIT, cache_source,
                                   digest, runner_environment, runner_settings)
@@ -91,13 +92,96 @@ def restore(directory):
     return {"restored": True, "service_started": True}
 
 
+def workspace_directory(path, create=False):
+    parts = path.relative_to(Path(NEW_ROOT)).parts
+    if any(part in (".", "..", "") for part in parts):
+        raise ValueError("Use only prepared workspace descendants")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(NEW_ROOT, flags)
+    try:
+        if os.fstat(descriptor).st_uid != os.getuid():
+            raise ValueError("The workspace must remain owner-controlled")
+        for part in parts:
+            try:
+                child = os.open(part, flags, dir_fd=descriptor)
+            except FileNotFoundError:
+                if not create:
+                    return False
+                os.mkdir(part, 0o700, dir_fd=descriptor)
+                child = os.open(part, flags, dir_fd=descriptor)
+            if os.fstat(child).st_uid != os.getuid():
+                os.close(child)
+                raise ValueError("Preserve workspace directories owned by another identity")
+            os.close(descriptor)
+            descriptor = child
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def listener_present():
+    installation = Path.home() / "mitosu-actions-runner"
+    for pid in subprocess.run(["pgrep", "-x", "Runner.Listener"], capture_output=True, text=True).stdout.split():
+        try:
+            if Path(os.readlink("/proc/" + pid + "/exe")).parent.parent == installation:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def workspace_status(directory, prepare=False):
+    record = json.loads(checked_file(directory / "state.json")[0])
+    current = {name: checked_file(path)[0] for name, path in paths().items()}
+    if any(digest(data) != record["changes"][name]["after_sha512"] for name, data in current.items()):
+        raise ValueError("Preserve configuration changed after the qualified maintenance")
+    if digest(current["cache"]) != CACHE_SHA512 or json.loads(current["runner"])["workFolder"] != NEW_ROOT:
+        raise ValueError("Use the qualified applied workspace and unchanged cache helper")
+    keys = record["environment_keys"]
+    selected = {}
+    for line in current["environment"].decode().splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in keys:
+            if key in selected:
+                raise ValueError("Duplicate prepared workspace environment key")
+            selected[key] = Path(value)
+    if len(selected) != 19 or set(selected) != set(keys):
+        raise ValueError("The prepared workspace environment changed")
+    directories = sorted(set(selected.values()), key=str)
+    missing = [str(path) for path in directories if not workspace_directory(path)]
+    before = listener_present()
+    if prepare:
+        if not idle() or not missing:
+            raise ValueError("Prepare only missing directories while native jobs are idle")
+        for path in directories:
+            workspace_directory(path, create=True)
+        service("restart")
+        for _ in range(30):
+            if listener_present():
+                break
+            time.sleep(1)
+    state = subprocess.run(["systemctl", "show", UNIT,
+                            "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts"],
+                           capture_output=True, text=True, check=True).stdout
+    status = dict(line.split("=", 1) for line in state.splitlines() if "=" in line)
+    present = listener_present()
+    return {"workspace_verified": True, "cache_helper_unchanged": True,
+            "baseline_configuration_hashes_match": True, "missing_directories_before": missing,
+            "directories_prepared": prepare, "listener_present_before": before,
+            "listener_present": present, "service_status": status,
+            "kvm_device_present": Path("/dev/kvm").is_char_device(),
+            "configuration_changed": prepare, "other_runner_registrations_modified": False,
+            "credentials_modified": False, "dns_changed": False,
+            "result": "success" if not prepare or present and status.get("ActiveState") == "active" else "failure"}
+
+
 def main():
     if (platform.system(), platform.machine()) != ("Linux", "aarch64") or os.getuid() != 501:
         raise SystemExit("Use the inspected native Ubuntu identity")
     if platform.node() not in ("lima-ubuntu", "lima-ubuntu-m5studio"):
         raise SystemExit("Use the inspected Ubuntu VM")
     mode, identifier = sys.argv[1:]
-    if mode not in ("check", "apply", "restore", "verify", "idle") or not all(
+    if mode not in ("check", "apply", "restore", "verify", "idle", "status", "prepare-directories") or not all(
             value.isdigit() for value in identifier.split("-")):
         raise SystemExit("Use a fixed maintenance operation and workflow identity")
     directory = Path.home() / ".local/share/runner-storage/mitosu-native-repair" / identifier
@@ -106,6 +190,9 @@ def main():
         return
     if mode == "restore":
         print(json.dumps(restore(directory)))
+        return
+    if mode in ("status", "prepare-directories"):
+        print(json.dumps(workspace_status(directory, prepare=mode == "prepare-directories")))
         return
     if mode == "verify":
         record = json.loads((directory / "state.json").read_text())
