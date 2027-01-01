@@ -31,7 +31,7 @@ def main():
     if not cli:
         raise SystemExit("The existing Lima management CLI is unavailable")
     rows = [json.loads(line) for line in output([cli, "list", "--json"]).splitlines() if line.strip()]
-    selected = [row for row in rows if row["name"] == "ubuntu-m5studio"]
+    selected = [row for row in rows if row["name"] == "ubuntu"]
     vm = selected[0] if len(selected) == 1 else None
     guest = r"""
 import ast,hashlib,json,os,pathlib,platform,stat,subprocess
@@ -40,11 +40,13 @@ jdk=root/'_tool/Java_Temurin-Hotspot_jdk'
 hook=pathlib.Path.home()/'.local/share/runner-storage/cache.py'
 assert hook.is_file() and not hook.is_symlink() and hook.stat().st_size<65536
 items=[]
+assert platform.machine()=='aarch64'
+assert platform.node() in ('lima-ubuntu','lima-ubuntu-m5studio')
 if jdk.is_dir():
  for path in sorted(jdk.rglob('LICENSE')):
   if len(items)==8:break
   info=path.lstat()
-  items.append({'path':str(path.relative_to(root)),'uid':info.st_uid,'gid':info.st_gid,'mode':oct(stat.S_IMODE(info.st_mode)),'symlink':path.is_symlink(),'link_target':os.readlink(path) if path.is_symlink() else None,'readable':os.access(path,os.R_OK),'writable':os.access(path,os.W_OK)})
+  items.append({'path':str(path.relative_to(root)),'uid':info.st_uid,'gid':info.st_gid,'mode':oct(stat.S_IMODE(info.st_mode)),'symlink':path.is_symlink(),'link_target':os.readlink(path) if path.is_symlink() else None,'readable':os.access(path,os.R_OK),'writable':os.access(path,os.W_OK),'parent_permissions':[{'uid':q.stat().st_uid,'gid':q.stat().st_gid,'mode':oct(stat.S_IMODE(q.stat().st_mode)),'writable':os.access(q,os.W_OK)} for q in (path.parent,path.parent.parent)]})
 tar_calls=[]
 for node in ast.walk(ast.parse(hook.read_text())):
  if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='command' and node.args and isinstance(node.args[0],ast.List):
@@ -52,7 +54,7 @@ for node in ast.walk(ast.parse(hook.read_text())):
   if values and isinstance(values[0],ast.Constant) and values[0].value=='tar':
    tar_calls.append([v.value if isinstance(v,ast.Constant) and isinstance(v.value,str) and len(v.value)<100 else '<expression>' for v in values])
 workers=subprocess.run(['pgrep','-x','Runner.Worker'],capture_output=True,text=True)
-print(json.dumps({'architecture':platform.machine(),'uid':os.getuid(),'kvm_device_present':pathlib.Path('/dev/kvm').is_char_device(),'active_workflow_process':workers.returncode==0,'cache_root_exists':root.is_dir(),'jdk_copy_exists':jdk.is_dir(),'jdk_license_metadata':items,'cache_hook_sha512':hashlib.sha512(hook.read_bytes()).hexdigest(),'cache_tar_arguments':tar_calls,'configuration_changed':False}))
+print(json.dumps({'architecture':platform.machine(),'uid':os.getuid(),'kvm_device_present':pathlib.Path('/dev/kvm').is_char_device(),'active_workflow_process':workers.returncode==0,'cache_root_exists':root.is_dir(),'jdk_copy_exists':jdk.is_dir(),'jdk_license_metadata':items,'cache_hook_sha512':hashlib.sha512(hook.read_bytes()).hexdigest(),'cache_tar_arguments':tar_calls,'cache_root_filesystem_readonly':bool(os.statvfs(root).f_flag&os.ST_RDONLY) if root.exists() else None,'configuration_changed':False}))
 """
     facts = {"inspection_available": False,
              "reason": "The expected native Linux VM is absent or stopped"}
