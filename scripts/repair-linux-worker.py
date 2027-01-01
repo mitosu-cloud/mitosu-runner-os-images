@@ -63,6 +63,7 @@ def plan():
               "shared_vm_restart_requires_all_workers_idle": True,
               "other_runner_registrations_modified": False,
               "cache_preimage_matches": digest(current["cache"][0]) == CACHE_SHA512,
+              "cache_helper_unchanged": proposed["cache"] == current["cache"][0],
               "environment_keys": keys, "registration_fields_unchanged_except_workspace": True,
               "changes": {name: {"before_sha512": digest(current[name][0]),
                                    "after_sha512": digest(data)} for name, data in proposed.items()},
@@ -83,7 +84,9 @@ def restore(directory):
         if digest(original) != record["changes"][name]["before_sha512"]:
             raise ValueError("The private configuration backup changed")
     for name, path in targets.items():
-        atomic(path, (directory / name).read_bytes(), record["modes"][name])
+        original = (directory / name).read_bytes()
+        if checked_file(path)[0] != original:
+            atomic(path, original, record["modes"][name])
     service("start")
     return {"restored": True, "service_started": True}
 
@@ -141,7 +144,8 @@ def main():
             if digest(checked_file(path)[0]) != result["changes"][name]["before_sha512"]:
                 raise ValueError("Configuration changed during preparation")
         for name, path in paths().items():
-            atomic(path, proposed[name], current[name][1])
+            if proposed[name] != current[name][0]:
+                atomic(path, proposed[name], current[name][1])
     except BaseException:
         restore(directory)
         raise

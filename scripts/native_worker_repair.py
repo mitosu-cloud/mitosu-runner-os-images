@@ -39,115 +39,23 @@ def nested_config(data):
 def cache_source(data, expected=CACHE_SHA512):
     if digest(data) != expected:
         raise ValueError("The inspected cache helper changed")
-    text = data.decode("ascii")
-    tree = ast.parse(text)
-    helper = "_mitosu_linux_work_root"
-    if helper in text:
-        raise ValueError("The scoped cache repair already exists")
-    path_names = {"Path"}
-    for item in tree.body:
-        if isinstance(item, ast.ImportFrom) and item.module == "pathlib":
-            path_names.update(alias.asname or alias.name for alias in item.names if alias.name == "Path")
-    for item in tree.body:
-        if isinstance(item, ast.Assign) and (
-                isinstance(item.value, ast.Name) and item.value.id in path_names
-                or isinstance(item.value, ast.Attribute) and item.value.attr == "Path"):
-            path_names.update(target.id for target in item.targets if isinstance(target, ast.Name))
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-
-    def scope(value):
-        while value in parents:
-            value = parents[value]
-            if isinstance(value, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                return value
-        return tree
-
-    def depends_on_root(value, owner, seen):
-        if isinstance(value, ast.Constant) and value.value == "/Volumes/runner-scratch/":
-            return True
-        if isinstance(value, ast.Name) and value.id not in seen:
-            definitions = [item.value for item in ast.walk(owner)
-                           if isinstance(item, ast.Assign) and scope(item) is owner
-                           and any(isinstance(target, ast.Name) and target.id == value.id for target in item.targets)]
-            if len(definitions) == 1 and depends_on_root(definitions[0], owner, seen | {value.id}):
-                return True
-        return any(depends_on_root(child, owner, seen) for child in ast.iter_child_nodes(value))
-
-    calls = []
+    tree = ast.parse(data.decode("ascii"))
+    readers = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        path = (isinstance(node.func, ast.Name) and node.func.id in path_names) or (
-            isinstance(node.func, ast.Attribute) and node.func.attr == "Path")
-        if path and depends_on_root(node, scope(node), set()):
-            calls.append(node)
-    candidates = set(calls)
-    outermost = []
-    for node in calls:
-        parent = parents.get(node)
-        while parent is not None and parent not in candidates:
-            parent = parents.get(parent)
-        if parent is None:
-            outermost.append(node)
-    if len(outermost) != 1:
-        roots = [item for item in ast.walk(tree) if isinstance(item, ast.Constant)
-                 and item.value == "/Volumes/runner-scratch/"]
-        shapes = []
-        for root in roots[:2]:
-            chain = []
-            for _ in range(5):
-                chain.append(type(root).__name__)
-                if root not in parents:
-                    break
-                root = parents[root]
-            shapes.append(">".join(chain))
-        raise ValueError("Expected one scratch-root construction; found=" + str(len(outermost))
-                         + "; shape=" + ",".join(shapes))
-    node = outermost[0]
-    while True:
-        parent = parents.get(node)
-        if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Div) and parent.left is node:
-            node = parent
-            continue
-        if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr == "joinpath":
-            outer = parents.get(parent)
-            if isinstance(outer, ast.Call) and outer.func is parent:
-                node = outer
-                continue
-        break
-    lines = text.splitlines(keepends=True)
-    start = sum(map(len, lines[:node.lineno - 1])) + node.col_offset
-    end = sum(map(len, lines[:node.end_lineno - 1])) + node.end_col_offset
-    wrapped = text[:start] + helper + "(" + text[start:end] + ")" + text[end:]
-    updated = ast.parse(wrapped)
-    position = 0
-    for item in updated.body:
-        if isinstance(item, (ast.Import, ast.ImportFrom)):
-            position = max(position, item.end_lineno)
-    parts = wrapped.splitlines(keepends=True)
-    definition = ("\ndef " + helper + "(value):\n"
-                  "    if str(value) == " + repr(OLD_ROOT) + ":\n"
-                  "        return type(value)(" + repr(NEW_ROOT) + ")\n"
-                  "    return value\n\n")
-    parts.insert(position, definition)
-    result = "".join(parts)
-    check = ast.parse(result)
-    check.body = [item for item in check.body if not (
-        isinstance(item, ast.FunctionDef) and item.name == helper)]
-
-    class Unwrap(ast.NodeTransformer):
-        def visit_Call(self, value):
-            self.generic_visit(value)
-            if isinstance(value.func, ast.Name) and value.func.id == helper:
-                if len(value.args) != 1 or value.keywords:
-                    raise ValueError("Unexpected repair wrapper")
-                return value.args[0]
-            return value
-
-    if ast.dump(Unwrap().visit(check)) != ast.dump(tree):
-        raise ValueError("The cache repair changed unrelated program behavior")
-    compile(result, "scoped-cache-helper", "exec")
-    return result.encode("ascii")
+        if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "environ" and isinstance(node.slice, ast.Constant)
+                and node.slice.value == "RUNNER_BUILD_ROOT"):
+            readers.append(node)
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.args and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "RUNNER_BUILD_ROOT"
+                and (node.func.attr == "getenv" or node.func.attr == "get"
+                     and isinstance(node.func.value, ast.Attribute)
+                     and node.func.value.attr == "environ")):
+            readers.append(node)
+    if len(readers) != 1:
+        raise ValueError("The inspected cache hook must read the runner workspace environment")
+    return data
 
 
 def runner_settings(data):
