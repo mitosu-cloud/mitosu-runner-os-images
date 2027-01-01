@@ -1,0 +1,43 @@
+name: Repair native ARM64 runtime worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Check the prepared repair or apply it while the VM is idle
+        type: choice
+        options: [check, apply]
+        default: check
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-arm-runtime-maintenance
+  cancel-in-progress: false
+
+jobs:
+  repair:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == '1031878'
+    runs-on: [self-hosted, macOS, ARM64, runtime-pack-verify]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - name: Check out reviewed maintenance source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check or apply the bounded native worker repair
+        env:
+          REPAIR_OPERATION: ${{ inputs.operation }}
+        run: python3 -B scripts/repair-native-arm-worker.py
+      - name: Retain the bounded repair receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-worker-repair-receipt
+          path: ${{ runner.temp }}/native-worker-repair-report.json
+          if-no-files-found: ignore
+          retention-days: 7

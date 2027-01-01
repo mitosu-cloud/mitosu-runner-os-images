@@ -182,3 +182,4 @@ python3 "$REPOSITORY_ROOT/tests/runner-transport-contract.py"
 python3 "$REPOSITORY_ROOT/tests/native-workload-release-contract.py"
 
 python3 "$REPOSITORY_ROOT/tests/guest-kernel-security-contract.py"
+python3 "$REPOSITORY_ROOT/tests/native-worker-repair.py"
