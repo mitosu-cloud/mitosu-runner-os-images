@@ -196,13 +196,16 @@ source_commit=1111111111111111111111111111111111111111
 source_version=0.1.0+g111111111
 embedded="$staging/embedded-runtime"
 mkdir -m 0700 -- "$embedded"
-python3 - "$staging" "$source_version" <<'PY'
+python3 - "$staging" "$source_version" "$REPOSITORY_ROOT/tests/common/guest-kernel.config" <<'PY'
 from pathlib import Path
+import gzip
 import struct
 import sys
 
 staging = Path(sys.argv[1])
 version = sys.argv[2].encode()
+kernel_config = b"IKCFG_ST" + gzip.compress(Path(sys.argv[3]).read_bytes(), mtime=0) + b"IKCFG_ED"
+(staging / "guest-kernel.bin").write_bytes(kernel_config)
 
 def elf(payload, *, shared=False):
     header = bytearray(64 + 56)
@@ -217,7 +220,7 @@ driver.write_bytes(elf(version))
 driver.chmod(0o755)
 embedded = staging / "embedded-runtime"
 for name in ("libkrun.so", "libkrunfw.so.5"):
-    (embedded / name).write_bytes(elf(name.encode(), shared=True))
+    (embedded / name).write_bytes(elf(name.encode() + (kernel_config if name == "libkrunfw.so.5" else b""), shared=True))
 for name, payload in {
     "openshell-sandbox": version,
     "openshell-supervisor": version + b" --parent-liveness-stdin",
@@ -228,7 +231,7 @@ for name, payload in {
 (staging / "runner_vm_host").write_bytes(elf(b"separate host fixture"))
 (staging / "runner_vm_host").chmod(0o755)
 (staging / "libkrun").write_bytes(elf(b"separate VM library fixture", shared=True))
-(staging / "libkrunfw").write_bytes(elf(b"separate VM firmware fixture", shared=True))
+(staging / "libkrunfw").write_bytes(elf(b"separate VM firmware fixture" + kernel_config, shared=True))
 PY
 for embedded_name in \
   libkrun.so libkrunfw.so.5 openshell-sandbox openshell-supervisor openshell-vm-init umoci; do
@@ -610,6 +613,7 @@ import subprocess
 import sys
 
 fixture, pack = map(Path, sys.argv[1:])
+kernel_config = (fixture / "guest-kernel.bin").read_bytes()
 pack.mkdir()
 embedded = fixture / "embedded-runtime"
 provenance = json.loads((fixture / "openshell-driver-vm-provenance.json").read_text())
@@ -640,7 +644,7 @@ for item in provenance["embedded_runtime"]["artifacts"]:
     expanded = (embedded / original).read_bytes()
     if original in libraries:
         item["name"] = libraries[original] + ".zst"
-        expanded = macho_library + original.encode()
+        expanded = macho_library + original.encode() + (kernel_config if original == "libkrunfw.so.5" else b"")
     elif original == "openshell-supervisor":
         expanded = macho + expanded[120:]
     else:
@@ -656,7 +660,7 @@ write_json("openshell_driver_vm_provenance", provenance)
 host, libkrun = macho + b"host", macho_library + b"library"
 write("runner_vm_host", host, True)
 write("libkrun", libkrun)
-write("libkrunfw", macho_library + b"firmware")
+write("libkrunfw", macho_library + b"firmware" + kernel_config)
 write_json("libkrun_runtime_binding", {
     "scoped_sync_abi": 1,
     "stage_isolation_abi": 1,
@@ -704,7 +708,7 @@ jq '.oci_images' "$mac_pack/manifest.json" >"$staging/macos-images.json"
 "$mac_validator" --pack-dir "$mac_compressed" --target-os macos --github-release >/dev/null
 pass 'macOS release proof covers the compressed artifact bytes'
 
-python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" "$mac_compressed" <<'PY'
+python3 - "$REPOSITORY_ROOT/scripts/verify-openshell-driver-provenance.py" "$mac_compressed" "$staging/guest-kernel.bin" <<'PY'
 from pathlib import Path
 import plistlib
 import runpy
@@ -713,15 +717,16 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-script, pack = sys.argv[1:]
+script, pack, kernel_path = sys.argv[1:]
+kernel_config = Path(kernel_path).read_bytes()
 verifier = runpy.run_path(script)
 macho = verifier['ARM64_MACHO'] + bytes.fromhex('0000000002000000') + b'\0' * 16
 macho_library = macho[:12] + struct.pack('<I', 6) + macho[16:]
 libraries = {
     macho_library + b'library': 'libkrun',
-    macho_library + b'firmware': 'libkrunfw',
+    macho_library + b'firmware' + kernel_config: 'libkrunfw',
     macho_library + b'libkrun.so': 'embedded libkrun.dylib',
-    macho_library + b'libkrunfw.so.5': 'embedded libkrunfw.5.dylib',
+    macho_library + b'libkrunfw.so.5' + kernel_config: 'embedded libkrunfw.5.dylib',
     macho + b'0.1.0+g111111111 --parent-liveness-stdin': 'embedded openshell-supervisor',
 }
 
