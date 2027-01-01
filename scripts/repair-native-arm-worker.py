@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from native_worker_repair import digest, nested_config
+from native_worker_repair import candidate_name, digest, nested_config
 
 HERE = Path(__file__).resolve().parent
 
@@ -80,10 +80,15 @@ def main():
         source.write_text("import Virtualization\nif #available(macOS 15.0, *) { print(VZGenericPlatformConfiguration.isNestedVirtualizationSupported) } else { print(false) }\n")
         if command(["xcrun", "swift", str(source)]) != "true":
             raise SystemExit("The host does not expose native nested virtualization")
-    with tempfile.NamedTemporaryFile(prefix=".native-check-", suffix=".yaml", dir=yaml.parent) as work:
-        work.write(candidate)
-        work.flush()
-        command([cli, "validate", work.name])
+    validation_file = yaml.with_name(candidate_name(identifier))
+    descriptor = os.open(validation_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as work:
+            work.write(candidate)
+            work.flush()
+        command([cli, "validate", str(validation_file)])
+    finally:
+        validation_file.unlink()
     plan = guest("check")
     report = {"operation": operation, "host_chip": chip, "vm": "ubuntu", "guest_plan": plan,
               "vm_config_before_sha512": digest(original), "vm_config_after_sha512": digest(candidate),

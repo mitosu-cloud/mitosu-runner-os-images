@@ -28,17 +28,28 @@ class RepairBoundaries(unittest.TestCase):
             repair.nested_config(b"nestedVirtualization: unexpected\n")
 
     def test_cache_root_mapping_keeps_other_namespaces(self):
-        original = b"from pathlib import Path\ndef root(bucket):\n return Path('/Volumes/runner-scratch/'+bucket+'-builds')\n"
-        result = repair.cache_source(original, repair.digest(original))
-        namespace = {}
-        exec(compile(result, "fixture", "exec"), namespace)
-        self.assertEqual(str(namespace["root"]("mitosu")), repair.NEW_ROOT)
-        for bucket in ("pelion", "izuma", "tlaloc"):
-            self.assertEqual(str(namespace["root"](bucket)), "/Volumes/runner-scratch/" + bucket + "-builds")
-        with self.assertRaises(ValueError):
-            repair.cache_source(original, "0" * 128)
-        with self.assertRaises(ValueError):
-            repair.cache_source(original + original, repair.digest(original + original))
+        expressions = ["Path('/Volumes/runner-scratch/'+bucket+'-builds')",
+                       "Path('/Volumes/runner-scratch/') / (bucket+'-builds')",
+                       "Path('/Volumes/runner-scratch/').joinpath(bucket+'-builds')"]
+        for expression in expressions:
+            original = ("from pathlib import Path\ndef root(bucket):\n return " + expression + "\n").encode()
+            result = repair.cache_source(original, repair.digest(original))
+            namespace = {}
+            exec(compile(result, "fixture", "exec"), namespace)
+            self.assertEqual(str(namespace["root"]("mitosu")), repair.NEW_ROOT)
+            for bucket in ("pelion", "izuma", "tlaloc"):
+                self.assertEqual(str(namespace["root"](bucket)), "/Volumes/runner-scratch/" + bucket + "-builds")
+            with self.assertRaises(ValueError):
+                repair.cache_source(original, "0" * 128)
+            with self.assertRaises(ValueError):
+                repair.cache_source(original + original, repair.digest(original + original))
+
+    def test_candidate_name_uses_the_valid_template_identifier(self):
+        name = repair.candidate_name("123456-1")
+        self.assertRegex(name[:-5], r"^[A-Za-z0-9]+(?:[._-](?:[A-Za-z0-9]+))*$")
+        for value in ("../bad", ".hidden", "1-2-3", "1_2"):
+            with self.assertRaises(ValueError):
+                repair.candidate_name(value)
 
     def test_restore_without_prepared_state_has_no_service_effect(self):
         with tempfile.TemporaryDirectory() as work, mock.patch.object(linux, "service") as service:

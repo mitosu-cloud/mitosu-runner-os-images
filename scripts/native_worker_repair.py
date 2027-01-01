@@ -15,6 +15,12 @@ def digest(data):
     return hashlib.sha512(data).hexdigest()
 
 
+def candidate_name(identifier):
+    if not re.fullmatch(r"[0-9]+-[0-9]+", identifier):
+        raise ValueError("Use an exact workflow run and attempt for the candidate name")
+    return "native-worker-check-" + identifier + ".yaml"
+
+
 def nested_config(data):
     text = data.decode("utf-8")
     matches = list(re.finditer(r"(?m)^nestedVirtualization\s*:[^\n]*$", text))
@@ -50,6 +56,18 @@ def cache_source(data, expected=CACHE_SHA512):
     if len(calls) != 1:
         raise ValueError("Expected one inspected scratch-root construction")
     node = calls[0]
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    while True:
+        parent = parents.get(node)
+        if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Div) and parent.left is node:
+            node = parent
+            continue
+        if isinstance(parent, ast.Attribute) and parent.value is node and parent.attr == "joinpath":
+            outer = parents.get(parent)
+            if isinstance(outer, ast.Call) and outer.func is parent:
+                node = outer
+                continue
+        break
     lines = text.splitlines(keepends=True)
     start = sum(map(len, lines[:node.lineno - 1])) + node.col_offset
     end = sum(map(len, lines[:node.end_lineno - 1])) + node.end_col_offset

@@ -43,7 +43,7 @@ def checked_file(path):
     info = path.lstat()
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
             or info.st_nlink != 1 or info.st_size > 131072):
-        raise ValueError("Use the inspected owner-controlled regular configuration files")
+        raise ValueError("Unexpected inspected file metadata: " + path.name + " owner=" + str(info.st_uid) + " current=" + str(os.getuid()) + " links=" + str(info.st_nlink))
     return path.read_bytes(), stat.S_IMODE(info.st_mode)
 
 
