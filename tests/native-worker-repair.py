@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
 import json
-import os
 from pathlib import Path
 import unittest
 import sys
@@ -28,43 +27,24 @@ class RepairBoundaries(unittest.TestCase):
         with self.assertRaises(ValueError):
             repair.nested_config(b"nestedVirtualization: unexpected\n")
 
-    def test_cache_root_mapping_keeps_other_namespaces(self):
-        expressions = [
-            ("from pathlib import Path", "Path('/Volumes/runner-scratch/'+bucket+'-builds')"),
-            ("from pathlib import Path", "Path('/Volumes/runner-scratch/') / (bucket+'-builds')"),
-            ("from pathlib import Path", "Path('/Volumes/runner-scratch/').joinpath(bucket+'-builds')"),
-            ("from pathlib import Path as P", "P('/Volumes/runner-scratch/'+bucket+'-builds')"),
-            ("import pathlib as p", "p.Path('/Volumes/runner-scratch/'+bucket+'-builds')"),
-            ("from pathlib import Path", "Path(Path('/Volumes/runner-scratch/') / (bucket+'-builds'))"),
-            ("import pathlib; P = pathlib.Path", "P('/Volumes/runner-scratch/'+bucket+'-builds')"),
-        ]
-        for imports, expression in expressions:
-            original = (imports + "\ndef root(bucket):\n return " + expression + "\n").encode()
-            result = repair.cache_source(original, repair.digest(original))
-            namespace = {}
-            exec(compile(result, "fixture", "exec"), namespace)
-            with mock.patch.dict(os.environ, {}, clear=True):
-                self.assertEqual(str(namespace["root"]("mitosu")), repair.NEW_ROOT)
-                for bucket in ("pelion", "izuma", "tlaloc"):
-                    self.assertEqual(str(namespace["root"](bucket)), "/Volumes/runner-scratch/" + bucket + "-builds")
+    def test_cache_helper_keeps_the_existing_environment_reader(self):
+        readers = ["os.environ['RUNNER_BUILD_ROOT']",
+                   "os.environ.get('RUNNER_BUILD_ROOT','')",
+                   "os.getenv('RUNNER_BUILD_ROOT','')"]
+        for reader in readers:
+            original = ("import os\nroot=" + reader + "\n"
+                        "if not root.startswith('/Volumes/runner-scratch/'):\n raise ValueError('root')\n").encode()
+            self.assertEqual(repair.cache_source(original, repair.digest(original)), original)
             with self.assertRaises(ValueError):
                 repair.cache_source(original, "0" * 128)
-            with self.assertRaises(ValueError):
-                repair.cache_source(original + original, repair.digest(original + original))
 
-    def test_cache_root_can_be_named_before_path_construction(self):
-        original = ("from pathlib import Path as P\nimport os\n"
-                    "def root(bucket):\n"
-                    " value=os.environ.get('RUNNER_BUILD_ROOT','/Volumes/runner-scratch/'+bucket+'-builds')\n"
-                    " return P(value)\n").encode()
-        result = repair.cache_source(original, repair.digest(original))
-        namespace = {}
-        exec(compile(result, "fixture", "exec"), namespace)
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(str(namespace["root"]("mitosu")), repair.NEW_ROOT)
-            self.assertEqual(str(namespace["root"]("pelion")), "/Volumes/runner-scratch/pelion-builds")
-        with mock.patch.dict(os.environ, {"RUNNER_BUILD_ROOT": repair.NEW_ROOT}):
-            self.assertEqual(str(namespace["root"]("mitosu")), repair.NEW_ROOT)
+    def test_cache_hook_without_the_workspace_reader_is_refused(self):
+        original = b"root='/Volumes/runner-scratch/'\n"
+        with self.assertRaises(ValueError):
+            repair.cache_source(original, repair.digest(original))
+        duplicate = b"import os\na=os.getenv('RUNNER_BUILD_ROOT')\nb=os.getenv('RUNNER_BUILD_ROOT')\n"
+        with self.assertRaises(ValueError):
+            repair.cache_source(duplicate, repair.digest(duplicate))
 
     def test_candidate_name_uses_the_valid_template_identifier(self):
         name = repair.candidate_name("123456-1")
